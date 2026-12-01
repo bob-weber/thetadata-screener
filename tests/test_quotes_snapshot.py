@@ -240,9 +240,10 @@ class FakeTastySession:
     way tastytrade does (string prices, unknown symbols omitted)."""
 
     def __init__(self, positions=None, token_status=200, quotes=None, chains=None,
-                 fail=None):
+                 fail=None, accounts=None):
         self.headers = {}
         self.positions = positions or {}    # {account number: [items]}
+        self.accounts = accounts            # raw account dicts; default from positions
         self.token_status = token_status
         self.quotes = quotes or {}          # {symbol: raw item}
         self.chains = chains or {}          # {underlying: [chain items]}
@@ -260,8 +261,8 @@ class FakeTastySession:
         if self.fail:
             raise self.fail
         if url.endswith("/customers/me/accounts"):
-            return _HttpResp({"data": {"items": [
-                {"account": {"account-number": n}} for n in self.positions]}})
+            accts = self.accounts or [{"account-number": n} for n in self.positions]
+            return _HttpResp({"data": {"items": [{"account": a} for a in accts]}})
         if url.endswith("/market-data/by-type"):
             assert len(params) <= tt.QUOTE_BATCH
             return _HttpResp({"data": {"items": [
@@ -297,6 +298,18 @@ class TastyPositions(unittest.TestCase):
         self.assertEqual(len(sess.posts), 1)             # one token per run
         self.assertEqual(sess.posts[0][1]["grant_type"], "refresh_token")
 
+    def test_nickname_labels_the_account_and_closed_accounts_are_skipped(self):
+        put = {"symbol": "ASTS  261120P00027000", "instrument-type": "Equity Option",
+               "underlying-symbol": "ASTS", "quantity": "1", "quantity-direction": "Short"}
+        sess = FakeTastySession(
+            positions={"5WX00303": [put], "5WX00329": [put], "5WX00111": [put]},
+            accounts=[{"account-number": "5WX00303", "nickname": "LSO"},
+                      {"account-number": "5WX00329", "nickname": ""},
+                      {"account-number": "5WX00111", "nickname": "Old", "is-closed": True}])
+        _, options = qs._fetch_tasty_positions(tt.TastyClient(CREDS, sess))
+        self.assertEqual([o["account"] for o in options], ["TT LSO", "TT ...329"])
+        self.assertFalse(any("5WX00111" in url for url, _ in sess.gets))
+
     def test_unpadded_symbol_is_normalised_to_occ(self):
         self.assertEqual(tt.occ_symbol("F 261218C00012000"), "F     261218C00012000")
         self.assertIsNone(tt.occ_symbol("./ESZ6 EW4X6 261127P5800"))
@@ -304,11 +317,11 @@ class TastyPositions(unittest.TestCase):
     def test_refused_refresh_token_is_an_auth_error(self):
         sess = FakeTastySession({}, token_status=401)
         with self.assertRaises(tt.TastyAuthError):
-            tt.TastyClient(CREDS, sess).account_numbers()
+            tt.TastyClient(CREDS, sess).accounts()
 
     def test_sandbox_flag_picks_cert_host(self):
         sess = FakeTastySession({})
-        tt.TastyClient({**CREDS, "sandbox": "true"}, sess).account_numbers()
+        tt.TastyClient({**CREDS, "sandbox": "true"}, sess).accounts()
         self.assertTrue(sess.posts[0][0].startswith(tt.SANDBOX_URL))
 
     def test_missing_secret_is_reported(self):
