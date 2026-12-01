@@ -216,3 +216,92 @@ class AddRollTargets(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ── tastytrade positions ───────────────────────────────────────────────────────
+
+from core import tastytrade_client as tt  # noqa: E402
+
+
+class _HttpResp:
+    def __init__(self, data, status=200):
+        self._data, self.status_code = data, status
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise RuntimeError(f"HTTP {self.status_code}")
+
+    def json(self):
+        return self._data
+
+
+class FakeTastySession:
+    """Answers the token, accounts and positions endpoints; records requests."""
+
+    def __init__(self, positions, token_status=200):
+        self.headers = {}
+        self.positions = positions          # {account number: [items]}
+        self.token_status = token_status
+        self.posts, self.gets = [], []
+
+    def post(self, url, json=None, timeout=None):
+        self.posts.append((url, json))
+        return _HttpResp({"access_token": "AT", "expires_in": 900},
+                         self.token_status)
+
+    def get(self, url, headers=None, timeout=None):
+        self.gets.append((url, headers))
+        assert headers == {"Authorization": "Bearer AT"}
+        if url.endswith("/customers/me/accounts"):
+            return _HttpResp({"data": {"items": [
+                {"account": {"account-number": n}} for n in self.positions]}})
+        num = url.rsplit("/", 2)[-2]
+        return _HttpResp({"data": {"items": self.positions[num]}})
+
+
+CREDS = {"client_secret": "S", "refresh_token": "R"}
+
+
+class TastyPositions(unittest.TestCase):
+    def test_short_options_and_long_stock_in_schwab_shape(self):
+        sess = FakeTastySession({"5WX12345": [
+            {"symbol": "ASTS  261120P00027000", "instrument-type": "Equity Option",
+             "underlying-symbol": "ASTS", "quantity": "2", "quantity-direction": "Short"},
+            {"symbol": "SOFI  261218P00015500", "instrument-type": "Equity Option",
+             "underlying-symbol": "SOFI", "quantity": 1, "quantity-direction": "Long"},
+            {"symbol": "MU", "instrument-type": "Equity",
+             "underlying-symbol": "MU", "quantity": "100", "quantity-direction": "Long"},
+            {"symbol": "./ESZ6", "instrument-type": "Future",
+             "quantity": "1", "quantity-direction": "Short"},
+        ]})
+        stocks, options = qs._fetch_tasty_positions(tt.TastyClient(CREDS, sess))
+        self.assertEqual(stocks, ["MU"])
+        self.assertEqual(options, [{
+            "account": "TT ...345", "symbol": "ASTS  261120P00027000",
+            "underlying": "ASTS", "type": "P", "strike": 27.0,
+            "expiry": date(2026, 11, 20), "qty": -2}])
+        self.assertEqual(len(sess.posts), 1)             # one token per run
+        self.assertEqual(sess.posts[0][1]["grant_type"], "refresh_token")
+
+    def test_unpadded_symbol_is_normalised_to_occ(self):
+        self.assertEqual(tt.occ_symbol("F 261218C00012000"), "F     261218C00012000")
+        self.assertIsNone(tt.occ_symbol("./ESZ6 EW4X6 261127P5800"))
+
+    def test_refused_refresh_token_is_an_auth_error(self):
+        sess = FakeTastySession({}, token_status=401)
+        with self.assertRaises(tt.TastyAuthError):
+            tt.TastyClient(CREDS, sess).account_numbers()
+
+    def test_sandbox_flag_picks_cert_host(self):
+        sess = FakeTastySession({})
+        tt.TastyClient({**CREDS, "sandbox": "true"}, sess).account_numbers()
+        self.assertTrue(sess.posts[0][0].startswith(tt.SANDBOX_URL))
+
+    def test_missing_secret_is_reported(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "creds.txt"
+            p.write_text("client_id=X\nclient_secret=\nrefresh_token=R\n")
+            with self.assertRaisesRegex(ValueError, "client_secret"):
+                tt.load_credentials(p)

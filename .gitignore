@@ -1,6 +1,7 @@
 # Credentials — never commit
 schwab_creds.txt
 schwab_token.json
+tastytrade_creds.txt
 
 # Scan cache files (regenerated on each run)
 *_cache.json

@@ -1,0 +1,13 @@
+# tastytrade API credentials (personal OAuth grant, read scope only).
+# Copy this file to `tastytrade_creds.txt` (gitignored) and fill in your values
+# from developer.tastytrade.com. Do NOT commit the real file.
+#
+# On developer.tastytrade.com: create an OAuth client (scope: read only — not
+# trade; redirect URL http://localhost:8000 if one is required), then create a
+# personal grant under it to get the refresh token. Check it with:
+#   gui-env/bin/python -m core.tastytrade_client
+
+client_id=YOUR_CLIENT_ID
+client_secret=YOUR_CLIENT_SECRET
+refresh_token=YOUR_REFRESH_TOKEN
+# sandbox=true
