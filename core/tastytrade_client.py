@@ -1,9 +1,16 @@
-"""tastytrade API client — positions only.
+"""tastytrade API client — positions, quotes and option-chain listings.
 
-``quotes_snapshot.py`` uses this to list tastytrade positions next to Schwab's.
-Quotes and option chains still come from Schwab: tastytrade option symbols are
-in the same OCC format (``ASTS  261120P00027000``) that Schwab quotes, so a
-tastytrade position goes through the same quote and roll-target code.
+``quotes_snapshot.py`` uses this to list tastytrade positions next to Schwab's,
+and as the second quote source: whatever Schwab can't price (or everything,
+when Schwab is down) is quoted here. tastytrade option symbols are in the same
+OCC format (``ASTS  261120P00027000``) that Schwab uses, so a symbol from
+either broker can be quoted by either.
+
+Everything is REST. ``/market-data/by-type`` returns a snapshot quote (bid,
+ask, mark, last, prev close, 52-week range) for up to ``QUOTE_BATCH`` symbols
+per call and silently omits symbols it doesn't know; ``/option-chains/{sym}/
+nested`` lists expirations and strikes with their OCC symbols but no prices.
+The DXLink streaming feed is not used.
 
 Authentication is OAuth 2.0 with a *personal grant*: the refresh token is made
 once in the tastytrade developer portal and exchanged for a ~15-minute access
@@ -35,6 +42,7 @@ PROD_URL = "https://api.tastyworks.com"
 SANDBOX_URL = "https://api.cert.tastyworks.com"
 USER_AGENT = "lso-tools/1.0"
 TIMEOUT = 20
+QUOTE_BATCH = 100       # /market-data/by-type rejects 101+ symbols (HTTP 400)
 
 
 class TastyAuthError(RuntimeError):
@@ -86,10 +94,10 @@ class TastyClient:
         resp.raise_for_status()
         self._token = resp.json()["access_token"]
 
-    def _get(self, path: str) -> dict:
+    def _get(self, path: str, params=None) -> dict:
         if self._token is None:
             self._authenticate()
-        resp = self.session.get(f"{self.base}{path}", timeout=TIMEOUT,
+        resp = self.session.get(f"{self.base}{path}", params=params, timeout=TIMEOUT,
                                 headers={"Authorization": f"Bearer {self._token}"})
         resp.raise_for_status()
         return resp.json()
@@ -101,6 +109,25 @@ class TastyClient:
 
     def positions(self, account_number: str) -> list[dict]:
         return self._get(f"/accounts/{account_number}/positions"
+                         ).get("data", {}).get("items", [])
+
+
+    def quotes(self, equities=(), options=()) -> dict:
+        """{symbol: raw quote item} for stock tickers and OCC option symbols.
+        Prices arrive as strings; unknown symbols are simply absent."""
+        pairs = ([("equity", s) for s in equities] +
+                 [("equity-option", s) for s in options])
+        out: dict = {}
+        for i in range(0, len(pairs), QUOTE_BATCH):
+            items = self._get("/market-data/by-type", params=pairs[i:i + QUOTE_BATCH]
+                              ).get("data", {}).get("items", [])
+            out.update({it["symbol"]: it for it in items if it.get("symbol")})
+        return out
+
+    def option_chain(self, underlying: str) -> list[dict]:
+        """Nested chain items: each has "option-chain-type" and "expirations",
+        each expiration "expiration-date" and "strikes" ({strike-price, put, call})."""
+        return self._get(f"/option-chains/{underlying}/nested"
                          ).get("data", {}).get("items", [])
 
 
