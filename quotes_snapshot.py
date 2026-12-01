@@ -9,6 +9,8 @@ accounts the token can see), so there is no position list to maintain:
     <venv python> quotes_snapshot.py                      # → quotes_snapshot.json
     <venv python> quotes_snapshot.py MU UPST VST          # plus extra tickers
     <venv python> quotes_snapshot.py --stdout             # print instead of writing
+    <venv python> quotes_snapshot.py -c KTOS:261211C33 KTOS:261218C34
+                                                          # plus extra option contracts
 
 Output goes to quotes_snapshot.json in the repo folder (overwritten each run;
 -o picks another path). Attach that file to the chat.
@@ -22,6 +24,17 @@ put intrinsic = max(0, strike - underlying last), call = max(0, last - strike),
 time_value = mark - intrinsic (not clamped; can dip below 0 on deep ITM lines).
 If the positions call fails, the quotes are still written and the reason is
 in "positions_error".
+
+"contracts" holds any extra contracts given with -c/--contract, in compact
+form UNDERLYING:YYMMDD[P|C]STRIKE (e.g. KTOS:261211C33, MU:261231P955) — the
+same fields as "options" with account "quote" and qty 0 — for pricing call
+roll-ups or any line the automatic roll targets don't cover.
+
+tastytrade positions are added when tastytrade_creds.txt exists (see
+core/tastytrade_client.py). Their accounts read "TT ...NNN" unless named in
+TASTY_ACCOUNT_NAMES; quotes and roll targets for them still come from Schwab.
+A tastytrade failure is reported in "tastytrade_error" and never changes the
+exit code.
 
 Short PUTS that need a roll also get a "roll_target" (skip with --no-targets):
 a put >= 5% ITM, or one expiring this week that is ITM or within 3% OTM, is
@@ -61,13 +74,16 @@ ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))       # main() also chdirs here; importing doesn't
 
 from core.schwab_client import get_client, is_auth_error, quotes  # noqa: E402
+from core import tastytrade_client  # noqa: E402
 
 BATCH = 250                         # same batch size the price screen uses
 
 # Account names by the last 3 digits of the account number, as schwab.com
 # shows them ("...576"). Unlisted accounts are reported as "...NNN".
 ACCOUNT_NAMES = {"576": "IRA", "060": "LSO", "463": "Michelle LSO", "891": "Stocks"}
-ACCOUNT_ORDER = list(ACCOUNT_NAMES.values())
+# tastytrade accounts, same scheme. Unlisted ones are reported as "TT ...NNN".
+TASTY_ACCOUNT_NAMES: dict[str, str] = {}
+ACCOUNT_ORDER = list(ACCOUNT_NAMES.values()) + list(TASTY_ACCOUNT_NAMES.values())
 
 
 def _read_symbols(paths: list[str]) -> list[str]:
@@ -122,6 +138,20 @@ def _slim(entry: dict) -> dict:
 
 # ── Positions (Accounts API) ───────────────────────────────────────────────────
 
+def _compact_to_occ(spec: str) -> str:
+    """'KTOS:261211C33' → 'KTOS  261211C00033000' (Schwab's OCC option symbol)."""
+    try:
+        und, rest = spec.split(":", 1)
+        yymmdd, cp, strike = rest[:6], rest[6].upper(), float(rest[7:])
+        datetime.strptime(yymmdd, "%y%m%d")
+        if cp not in "PC" or strike <= 0:
+            raise ValueError
+    except (ValueError, IndexError):
+        raise SystemExit(f"Bad contract '{spec}': use UNDERLYING:YYMMDD[P|C]STRIKE, "
+                         "e.g. KTOS:261211C33")
+    return f"{und.upper():<6}{yymmdd}{cp}{round(strike * 1000):08d}"
+
+
 def _parse_occ(sym: str) -> tuple[str, date, str, float]:
     """'ASTS  261120P00027000' → ('ASTS', 2026-11-20, 'P', 27.0)."""
     return (sym[:6].strip(),
@@ -154,9 +184,43 @@ def _fetch_positions(client) -> tuple[list[str], list[dict]]:
                     "type": cp, "strike": strike, "expiry": expiry,
                     "qty": -int(p["shortQuantity"]),
                 })
+    _sort_options(options)
+    return stocks, options
+
+
+def _sort_options(options: list[dict]) -> None:
     rank = {n: i for i, n in enumerate(ACCOUNT_ORDER)}
     options.sort(key=lambda o: (rank.get(o["account"], 99), o["account"],
                                 o["expiry"], o["underlying"], o["strike"]))
+
+
+def _fetch_tasty_positions(tc) -> tuple[list[str], list[dict]]:
+    """Held stock tickers and short equity-option positions in every tastytrade
+    account, in the same shape as _fetch_positions. Futures, futures options
+    and crypto are skipped — Schwab can't quote them."""
+    stocks: list[str] = []
+    options: list[dict] = []
+    for num in tc.account_numbers():
+        name = TASTY_ACCOUNT_NAMES.get(num[-3:], f"TT ...{num[-3:]}")
+        for p in tc.positions(num):
+            kind = p.get("instrument-type")
+            qty = abs(float(p.get("quantity") or 0))
+            direction = p.get("quantity-direction")
+            if not qty:
+                continue
+            if kind == "Equity" and direction == "Long":
+                stocks.append(p["symbol"])
+            elif kind == "Equity Option" and direction == "Short":
+                sym = tastytrade_client.occ_symbol(p.get("symbol", ""))
+                if sym is None:
+                    continue
+                und, expiry, cp, strike = _parse_occ(sym)
+                options.append({
+                    "account": name, "symbol": sym,
+                    "underlying": p.get("underlying-symbol") or und,
+                    "type": cp, "strike": strike, "expiry": expiry,
+                    "qty": -int(qty),
+                })
     return stocks, options
 
 
@@ -312,12 +376,24 @@ def main() -> int:
     ap.add_argument("-o", "--out", default=str(ROOT / "quotes_snapshot.json"),
                     help="output file (default: quotes_snapshot.json in the repo folder)")
     ap.add_argument("--stdout", action="store_true", help="print the JSON instead")
+    ap.add_argument("-c", "--contract", action="extend", nargs="+", default=[],
+                    metavar="UND:YYMMDDCSTRIKE",
+                    help="extra option contracts to quote, e.g. KTOS:261211C33")
     ap.add_argument("--no-targets", action="store_true",
                     help="skip roll-target quotes for short puts")
     args = ap.parse_args()
 
+    extra = []                      # -c contracts, as position-shaped dicts
+    for spec in dict.fromkeys(args.contract):
+        sym = _compact_to_occ(spec)
+        und, expiry, cp, strike = _parse_occ(sym)
+        extra.append({"account": "quote", "symbol": sym, "underlying": und,
+                      "type": cp, "strike": strike, "expiry": expiry, "qty": 0})
+
     result = {"as_of": datetime.now(timezone.utc).isoformat(),
               "quotes": {}, "missing": [], "options": []}
+    if extra:
+        result["contracts"] = []
     try:
         client = get_client(interactive=False)
         try:
@@ -329,12 +405,24 @@ def main() -> int:
             result["positions_error"] = str(exc)[:300]
             print(f"Positions fetch failed, quotes only: {exc}", file=sys.stderr)
 
+        # tastytrade positions, if configured. Its failures never stop the
+        # Schwab snapshot and never read as a Schwab login problem.
+        if tastytrade_client.TASTY_CREDS_FILE.exists():
+            try:
+                t_held, t_positions = _fetch_tasty_positions(tastytrade_client.get_client())
+                held += t_held
+                positions += t_positions
+                _sort_options(positions)
+            except Exception as exc:
+                result["tastytrade_error"] = str(exc)[:300]
+                print(f"tastytrade positions failed: {exc}", file=sys.stderr)
+
         # Stocks: explicit tickers, held shares, every option underlying —
         # upper-cased, de-duplicated, first-seen order.
         stocks = list(dict.fromkeys(s.upper() for s in
                                     args.symbols + _read_symbols(args.file) +
-                                    held + [p["underlying"] for p in positions]))
-        contracts = list(dict.fromkeys(p["symbol"] for p in positions))
+                                    held + [p["underlying"] for p in positions + extra]))
+        contracts = list(dict.fromkeys(p["symbol"] for p in positions + extra))
         wanted = stocks + contracts
         if not wanted:
             print("No tickers given and no positions found.", file=sys.stderr)
@@ -364,6 +452,12 @@ def main() -> int:
             result["missing"].append(pos["symbol"])
         und_last = result["quotes"].get(pos["underlying"], {}).get("last")
         result["options"].append(_option_row(pos, oq, und_last, today))
+    for pos in extra:
+        oq = raw.get(pos["symbol"])
+        if not (oq and "quote" in oq) and pos["symbol"] not in result["missing"]:
+            result["missing"].append(pos["symbol"])
+        und_last = result["quotes"].get(pos["underlying"], {}).get("last")
+        result["contracts"].append(_option_row(pos, oq, und_last, today))
 
     if not args.no_targets:
         try:
@@ -386,8 +480,10 @@ def main() -> int:
         accts = sorted({o["account"] for o in result["options"]})
         print(f"Wrote {args.out}: {len(result['quotes'])} stocks, "
               f"{len(result['options'])} short options ({', '.join(accts) or 'none'})"
+              + (f", {len(result['contracts'])} extra contracts" if extra else "")
               + (f", MISSING {len(result['missing'])}" if result["missing"] else "")
-              + (", POSITIONS ERROR" if "positions_error" in result else ""),
+              + (", POSITIONS ERROR" if "positions_error" in result else "")
+              + (", TASTYTRADE ERROR" if "tastytrade_error" in result else ""),
               file=sys.stderr)
     return 0
 

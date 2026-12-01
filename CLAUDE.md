@@ -18,6 +18,9 @@ gui-env/bin/python -m core.schwab_client login
 
 # Quotes + open short options across all accounts → quotes_snapshot.json
 gui-env/bin/python quotes_snapshot.py [TICKER ...] [--stdout]
+
+# tastytrade smoke test (needs tastytrade_creds.txt; prints account endings + position counts)
+gui-env/bin/python -m core.tastytrade_client
 ```
 
 Tests (stdlib `unittest`; no linting config):
@@ -26,7 +29,7 @@ Tests (stdlib `unittest`; no linting config):
 gui-env/bin/python -m unittest discover tests
 ```
 
-`tests/test_portfolio.py` builds a made-up TOS statement in a temp directory (also the working directory, so real account files are never read or written) and checks statement parsing, fees, capital, transfers, rolls and target prices — each case a bug that shipped once. `tests/test_screener.py` covers the screener with Schwab, yfinance and EDGAR stubbed out (calendar, OTM direction, Pass 2 returning every symbol, Stop keeping fetched histories, the circuit breaker, universe validation on an expired token, LSO grading on a failed lookup, confirmed litigation entries). `tests/test_quotes_snapshot.py` covers the short-put roll targets in `quotes_snapshot.py` against a stub chain that honours the strike and date window (bands, at-band and MAXED lines, Mon/Wed and holiday-Thursday expiries, close cost floored at intrinsic, the placeholder-quote case, the one-week fallback and `past_cap`); importing the script doesn't change directory — only `main()` does. Run the suite after any change to `gui/`, `core/` or `quotes_snapshot.py`.
+`tests/test_portfolio.py` builds a made-up TOS statement in a temp directory (also the working directory, so real account files are never read or written) and checks statement parsing, fees, capital, transfers, rolls and target prices — each case a bug that shipped once. `tests/test_screener.py` covers the screener with Schwab, yfinance and EDGAR stubbed out (calendar, OTM direction, Pass 2 returning every symbol, Stop keeping fetched histories, the circuit breaker, universe validation on an expired token, LSO grading on a failed lookup, confirmed litigation entries). `tests/test_quotes_snapshot.py` covers the short-put roll targets in `quotes_snapshot.py` against a stub chain that honours the strike and date window (bands, at-band and MAXED lines, Mon/Wed and holiday-Thursday expiries, close cost floored at intrinsic, the placeholder-quote case, the one-week fallback and `past_cap`) and the tastytrade position fetch against a stub HTTP session; importing the script doesn't change directory — only `main()` does. Run the suite after any change to `gui/`, `core/` or `quotes_snapshot.py`.
 
 ## Architecture
 
@@ -63,6 +66,8 @@ The GUI tabs pass data forward via PyQt6 signals (`scan_finished`, `scan_finishe
   - Uses `screener._RateLimiter` but **not** `_concurrent_fetch`: that one is Schwab-wired (auth detection, and a circuit breaker that reports a hard block as "Schwab is blocking requests"), which would be a misleading error for an EDGAR failure.
 
 - **`schwab_client.py`** — Schwab API client (wraps schwab-py); the code only reads, and nothing calls an order endpoint. `get_client()` (cached token + manual-login fallback), `quotes()`, `option_chain()`, `price_history_daily()`. Credentials in gitignored `schwab_creds.txt`; token cached in gitignored `schwab_token.json` (access ~30 min, refresh ~7 days).
+
+- **`tastytrade_client.py`** — tastytrade REST client, positions only (`account_numbers()`, `positions()`), via `requests` rather than the SDK. A personal OAuth grant's refresh token is exchanged for an access token on each run; no token file, no browser login. Credentials in gitignored `tastytrade_creds.txt` (template: `tastytrade_creds.txt.example`). The grant has the `read` scope only, so unlike the Schwab token this credential can't trade. `occ_symbol()` normalises option symbols to the padded OCC form Schwab quotes.
 
 - **`lso_analyzer.py`** — scores and grades symbols for LSO (wheel-strategy) suitability using yfinance metadata.
   - `analyze_symbol()` — fetches sector, beta, market cap, dividend, earnings date from `yf.Ticker.info` and `ticker.calendar`. Starts at base score 70; applies adjustments from `_SECTOR_SCORES`, `_INDUSTRY_EXTRA`, `_score_beta()`, `_score_market_cap()`.
@@ -111,4 +116,4 @@ Built with PyQt6. `run_screener.py` just creates the `QApplication` (no local te
 
 All screener market data comes from the Schwab Market Data API, via `core/schwab_client.py` wrapping schwab-py. OAuth 2.0; the access token (cached in gitignored `schwab_token.json`) auto-refreshes, and the ~7-day refresh token requires re-running `python -m core.schwab_client login`. App key/secret live in gitignored `schwab_creds.txt` (template: `schwab_creds.txt.example`). The token **has account access**, not just market data: `quotes_snapshot.py` reads every account's positions through the Accounts API (`client.get_accounts`). Nothing in the code places, replaces or cancels orders, but the token itself isn't what prevents that — keep it that way, and treat `schwab_token.json` as a trading credential. The portfolio tracker still works from TOS statement CSVs, not the API. yfinance still supplies LSO/portfolio metadata.
 
-`quotes_snapshot.py` (repo root) dumps quotes for the given tickers, every held stock and every option underlying, plus each open **short** option with intrinsic and time value, to `quotes_snapshot.json` (gitignored — it holds live positions) for attaching to a chat: roll checks and the morning brief. It never prompts for login; exit code 2 means the refresh token has expired.
+`quotes_snapshot.py` (repo root) dumps quotes for the given tickers, every held stock and every option underlying, plus each open **short** option with intrinsic and time value, to `quotes_snapshot.json` (gitignored — it holds live positions) for attaching to a chat: roll checks and the morning brief. It never prompts for login; exit code 2 means the refresh token has expired. When `tastytrade_creds.txt` exists it also lists tastytrade positions (accounts shown as `TT ...NNN` unless named in `TASTY_ACCOUNT_NAMES`); quotes and roll-target chains for them still come from Schwab. A tastytrade failure lands in `tastytrade_error` and never changes the exit code — nor is it read as a Schwab login problem.
