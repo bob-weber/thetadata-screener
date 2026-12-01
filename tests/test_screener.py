@@ -16,10 +16,14 @@ from unittest import mock
 
 import pandas as pd
 
+from core import brokers
+from core import dxlink
 from core import lso_analyzer as la
+from core import tastytrade_client as tt
 from core import litigation_review as lr
 from core import schwab_client
 from core import screener as sc
+from tests.fakes import CREDS, FakeDXLink, FakeTastySession, _chain, _inst, _tq
 
 
 class _InTempDir(unittest.TestCase):
@@ -185,6 +189,129 @@ class Litigation(unittest.TestCase):
                 self.assertTrue(json.load(f)["X"]["confirmed"])
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
+
+
+
+# ── tastytrade as the screener's source ───────────────────────────────────────
+
+def _utc_daily(n, through):
+    """n weekday bars stamped midnight UTC (as DXLink stamps them), ending at
+    `through` inclusive, oldest first, gently oscillating."""
+    out, d = [], through
+    while len(out) < n:
+        if d.weekday() < 5:
+            out.append(int(datetime(d.year, d.month, d.day, tzinfo=__import__("datetime").timezone.utc)
+                           .timestamp() * 1000))
+        d -= timedelta(days=1)
+    return [(ts, 50.0 + (i % 7) - 3) for i, ts in enumerate(reversed(out))]
+
+
+class TastytradeSource(_InTempDir):
+    """Each pass on tastytrade alone, and auto falling back to it mid-scan."""
+
+    def _src(self, schwab=None, mode="tastytrade", **session):
+        tc = tt.TastyClient(CREDS, FakeTastySession(**session))
+        src = brokers.Sources(schwab, tc)
+        return mock.patch.object(brokers, "open_sources", return_value=src), src
+
+    def test_price_screen_from_tastytrade(self):
+        patch, _ = self._src(quotes={"MU": _tq("MU", 1, 1, 1, last=697.04, prev=646.95)})
+        with patch:
+            rows = sc.run_price_screen({"source": "tastytrade", "symbols": ["MU", "SQ"]},
+                                       use_cache=False)
+        self.assertEqual(rows, [{"symbol": "MU", "price": 697.04}])
+
+    def test_expired_schwab_falls_back_to_tastytrade_for_prices(self):
+        patch, src = self._src(schwab=object(), quotes={"MU": _tq("MU", 1, 1, 1, last=10.0, prev=9.0)})
+        with patch, mock.patch.object(schwab_client, "quotes", side_effect=RuntimeError("invalid_grant")):
+            rows = sc.run_price_screen({"source": "auto", "symbols": ["MU"]}, use_cache=False)
+        self.assertEqual(rows, [{"symbol": "MU", "price": 10.0}])
+        self.assertTrue(src.schwab_login_expired)
+
+    def test_history_from_dxlink_drops_todays_bar_and_dates_in_utc(self):
+        from zoneinfo import ZoneInfo
+        et_today = datetime.now(ZoneInfo("America/New_York")).date()   # what the pass uses
+        bars = {"GOOD": _utc_daily(150, et_today)}      # ends with today's bar on a weekday
+        utc = __import__("datetime").timezone.utc
+        done = [ts for ts, _ in bars["GOOD"]
+                if datetime.fromtimestamp(ts / 1000, utc).date() < et_today]
+        patch, _ = self._src()
+        with patch, mock.patch.object(dxlink, "connect", return_value=FakeDXLink(bars)):
+            rows = sc.run_technical_filter({"source": "tastytrade"},
+                                           [{"symbol": "GOOD", "price": 50.0}],
+                                           history_store_file="store.json",
+                                           candidates_cache_file="cands.json", use_cache=False)
+        self.assertIsNotNone(rows[0]["rsi"])
+        with open("store.json") as f:
+            stored = json.load(f)["GOOD"]
+        self.assertEqual(len(stored["closes"]), len(done))              # today's dropped
+        self.assertEqual(stored["last"],
+                         datetime.fromtimestamp(done[-1] / 1000, utc).date().isoformat())
+
+    def test_schwab_login_dying_mid_history_hands_the_rest_to_tastytrade(self):
+        today = date.today()
+        bars = {s: _utc_daily(150, today) for s in ("A", "B")}
+        patch, src = self._src(schwab=object())
+        logs = []
+        with patch, mock.patch.object(dxlink, "connect", return_value=FakeDXLink(bars)), \
+             mock.patch.object(schwab_client, "price_history_daily",
+                               side_effect=RuntimeError("invalid_grant")), \
+             mock.patch.object(sc.time, "sleep"):
+            rows = sc.run_technical_filter({"source": "auto"},
+                                           [{"symbol": s, "price": 50.0} for s in bars],
+                                           on_log=logs.append,
+                                           history_store_file="store.json",
+                                           candidates_cache_file="cands.json", use_cache=False)
+        self.assertTrue(all(r["rsi"] is not None for r in rows))
+        self.assertIsNone(src.schwab)
+        self.assertTrue(any("continuing with tastytrade" in m for m in logs))
+
+    def test_option_chains_from_tastytrade(self):
+        exp = date.today() + timedelta(days=10)
+        put = f"X     {exp:%y%m%d}P00045000"
+        q = {**_tq(put, 0.60, 0.70, 0.65), "delta": "-0.2", "volatility": "0.45",
+             "open-interest": 120}
+        patch, _ = self._src(chains={"X": _chain((exp, [45.0]))}, quotes={put: q})
+        with patch:
+            rows = sc.run_options_filter(
+                [{"symbol": "X", "price": 50.0, "passes": True}],
+                {"source": "tastytrade", "right": "P", "side": "sell",
+                 "premium_pct_min": 0.005, "premium_pct_max": 0.05,
+                 "dte_min": 1, "dte_max": 30, "oi_min": 1})
+        self.assertEqual([(r["symbol"], r["strike"], r["premium"]) for r in rows],
+                         [("X", 45.0, 0.6)])
+
+    def test_universe_from_tastytrade(self):
+        inst = {s: _inst(s, d, **kw) for s, d, kw in [
+            ("MU", "Micron Technology, Inc. - Common Stock", {}),
+            ("PAA", "Plains All American Pipeline, L.P. - Common Units representing LP Interests", {}),
+            ("AACIU", "Armada Acquisition Corp. III - Units", {"optionable": False}),
+            ("CORZW", "Core Scientific, Inc. - Tranche 1 Warrants", {}),
+            ("AAME", "Atlantic American Corporation - Common Stock", {"optionable": False}),
+            ("BRK/B", "Berkshire Hathaway Inc. - Class B", {}),
+        ]}
+        tc = tt.TastyClient(CREDS, FakeTastySession(instruments=inst))
+        resolved, rejected = sc._resolve_tasty(
+            tc, ["MU", "PAA", "AACIU", "CORZW", "AAME", "BRK-B", "GONE"])
+        self.assertEqual(resolved, {"MU": "MU", "PAA": "PAA", "BRK-B": "BRK/B"})
+        self.assertEqual(rejected, {"AACIU": "unit", "CORZW": "warrant", "AAME": "not-optionable"})
+
+    def test_tastytrade_only_without_creds_says_so(self):
+        src = brokers.Sources()
+        with mock.patch.object(brokers, "open_sources", return_value=src):
+            with self.assertRaisesRegex(sc.ScreenerError, "tastytrade isn't set up"):
+                sc.run_price_screen({"source": "tastytrade", "symbols": ["MU"]}, use_cache=False)
+
+    def test_chart_daily_bars_keep_their_utc_trading_date(self):
+        bars = {"MU": [(int(datetime(2026, 11, 27, tzinfo=__import__("datetime").timezone.utc)
+                            .timestamp() * 1000), 646.95),
+                       (int(datetime(2026, 11, 30, tzinfo=__import__("datetime").timezone.utc)
+                            .timestamp() * 1000), 690.46)]}
+        patch, _ = self._src()
+        with patch, mock.patch.object(dxlink, "connect", return_value=FakeDXLink(bars)):
+            df = sc.fetch_history_df("MU", days=10, source="tastytrade")
+        self.assertEqual([str(d.date()) for d in df.index], ["2026-11-27", "2026-11-30"])
+        self.assertEqual(list(df["close"]), [646.95, 690.46])
 
 
 if __name__ == "__main__":

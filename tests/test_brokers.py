@@ -12,7 +12,7 @@ from unittest import mock
 
 from core import brokers
 from core import tastytrade_client as tt
-from tests.fakes import CREDS, FakeClient, FakeSchwab, FakeTastySession, _tq
+from tests.fakes import CREDS, FakeClient, FakeSchwab, FakeTastySession, _chain, _inst, _tq
 
 PUT = "X     261204P00050000"
 
@@ -157,6 +157,67 @@ class FindPut(unittest.TestCase):
     def test_unknown_mode_is_rejected(self):
         with self.assertRaises(ValueError):
             brokers.open_sources("etrade")
+
+
+class TastyRejectKind(unittest.TestCase):
+    def kind(self, desc, **kw):
+        return brokers.tasty_reject_kind(_inst("X", desc, **kw))
+
+    def test_spac_pieces(self):
+        self.assertEqual(self.kind("Armada Acquisition Corp. III - Units"), "unit")
+        self.assertEqual(self.kind("Armada Acquisition Corp. III - Warrant"), "warrant")
+        self.assertEqual(self.kind("Core Scientific, Inc. - Tranche 1 Warrants"), "warrant")
+        self.assertEqual(self.kind("Gen Digital Inc. - Contingent Value Rights"), "rights")
+
+    def test_partnership_units_are_stock(self):
+        self.assertIsNone(self.kind("Plains All American Pipeline, L.P. - Common Units "
+                                    "representing Limited Partner Interests"))
+        self.assertIsNone(self.kind("Icahn Enterprises L.P. - Depositary Units "
+                                    "representing Limited Partner Interests"))
+
+    def test_type_words_in_the_company_name_dont_count(self):
+        self.assertIsNone(self.kind("Rights Holdings Units Inc - Common Stock"))
+
+    def test_optionability_and_activity(self):
+        self.assertEqual(self.kind("ATA Creativity - American Depositary Shares",
+                                   optionable=False), "not-optionable")
+        self.assertEqual(self.kind("Luxfer - Ordinary Shares", active=False), "inactive")
+        self.assertIsNone(self.kind("Micron Technology, Inc. - Common Stock"))
+
+
+class TastyChainRows(unittest.TestCase):
+    TODAY = date(2026, 11, 30)
+    EXP = date(2026, 12, 11)
+
+    def _src(self, quotes):
+        chain = _chain((self.EXP, [15.0, 45.0, 50.0, 70.0]),
+                       (date(2027, 3, 19), [45.0]))                # beyond to_date
+        chain.append({"option-chain-type": "Non-standard", "expirations": [
+            {"expiration-date": self.EXP.isoformat(), "strikes": [
+                {"strike-price": "45.0", "put": "X1    261211P00045000"}]}]})
+        sess = FakeTastySession(chains={"X": chain}, quotes=quotes)
+        return brokers.Sources(None, tt.TastyClient(CREDS, sess)), sess
+
+    def test_rows_match_schwabs_shape_with_iv_in_percent(self):
+        sym = f"X     {self.EXP:%y%m%d}P00045000"
+        q = {**_tq(sym, 0.9, 1.0, 0.95), "delta": "-0.21", "volatility": "0.4512",
+             "open-interest": 340}
+        src, _ = self._src({sym: q})
+        rows = brokers.option_chain_rows_tasty(src, "X", "P", date(2026, 12, 31),
+                                               price=50.0, today=self.TODAY)
+        self.assertEqual(list(rows), [self.EXP])
+        self.assertEqual(rows[self.EXP], [{"strike": 45.0, "bid": 0.9, "ask": 1.0,
+                                           "delta": -0.21, "iv": 45.12, "open_interest": 340}])
+
+    def test_strike_band_and_adjusted_chain_limit_what_is_quoted(self):
+        src, sess = self._src({})
+        brokers.option_chain_rows_tasty(src, "X", "P", date(2026, 12, 31),
+                                        price=50.0, today=self.TODAY)
+        quoted = [sym for url, params in sess.gets if url.endswith("/by-type")
+                  for _, sym in params]
+        # 15 is under 0.40×50, 70 over 1.15×50; the X1 adjusted contract and
+        # the March expiry (past to_date) are skipped.
+        self.assertEqual(sorted(quoted), [f"X     {self.EXP:%y%m%d}P{k:05d}000" for k in (45, 50)])
 
 
 if __name__ == "__main__":

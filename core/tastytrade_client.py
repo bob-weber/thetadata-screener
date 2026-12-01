@@ -43,6 +43,7 @@ SANDBOX_URL = "https://api.cert.tastyworks.com"
 USER_AGENT = "lso-tools/1.0"
 TIMEOUT = 20
 QUOTE_BATCH = 100       # /market-data/by-type rejects 101+ symbols (HTTP 400)
+INSTRUMENT_BATCH = 200  # /instruments/equities: 250 works, 500 is a 414 (URL too long)
 
 
 class TastyAuthError(RuntimeError):
@@ -128,6 +129,19 @@ class TastyClient:
         for i in range(0, len(pairs), QUOTE_BATCH):
             items = self._get("/market-data/by-type", params=pairs[i:i + QUOTE_BATCH]
                               ).get("data", {}).get("items", [])
+            out.update({it["symbol"]: it for it in items if it.get("symbol")})
+        return out
+
+    def instruments(self, symbols) -> dict:
+        """{symbol: equity instrument} — description, is-etf, active,
+        option-tick-sizes (present when options are permitted, though not
+        proof that any are listed). Unknown symbols are simply absent."""
+        symbols = list(symbols)
+        out: dict = {}
+        for i in range(0, len(symbols), INSTRUMENT_BATCH):
+            items = self._get("/instruments/equities", params=[
+                ("symbol[]", s) for s in symbols[i:i + INSTRUMENT_BATCH]]
+                ).get("data", {}).get("items", [])
             out.update({it["symbol"]: it for it in items if it.get("symbol")})
         return out
 

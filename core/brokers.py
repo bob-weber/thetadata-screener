@@ -26,12 +26,12 @@ Symbols are OCC (``ASTS  261120P00027000``), which both brokers use.
 from __future__ import annotations
 
 import os
+import re
 import sys
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
-from core import tastytrade_client
-from core.schwab_client import get_client, is_auth_error, quotes
+from core import schwab_client, tastytrade_client
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCHWAB_QUOTE_BATCH = 250            # same batch size the price screen uses
@@ -84,14 +84,17 @@ class Sources:
         self.schwab, self.tastytrade = schwab, tastytrade
         self.errors: dict[str, list[str]] = {}
         self.schwab_login_expired = False
+        self.failures = 0                   # every fail() call, repeats included
+        self.on_error = None                # callable(str); stderr when None
         self._chains: dict = {}             # tastytrade nested chains per underlying
 
     def live(self):
         return [(n, getattr(self, n)) for n in self.NAMES if getattr(self, n) is not None]
 
     def fail(self, name: str, stage: str, exc: Exception) -> None:
+        self.failures += 1
         if name == "schwab":
-            auth = is_auth_error(exc) or "No Schwab token" in str(exc)
+            auth = schwab_client.is_auth_error(exc) or "No Schwab token" in str(exc)
         else:
             auth = isinstance(exc, tastytrade_client.TastyAuthError)
         if auth and name == "schwab":
@@ -107,7 +110,11 @@ class Sources:
         msgs = self.errors.setdefault(name, [])
         if msg not in msgs:
             msgs.append(msg)
-            print(f"{name} failed — {msg}", file=sys.stderr)
+            line = f"{name} failed — {msg}"
+            if self.on_error:
+                self.on_error(line)
+            else:
+                print(line, file=sys.stderr)
         if auth:
             setattr(self, name, None)
 
@@ -125,7 +132,7 @@ def open_sources(mode: str = "auto", schwab_login=None, tasty_login=None) -> Sou
     directory, so call this from the repo root."""
     if mode not in SOURCE_MODES:
         raise ValueError(f"source mode {mode!r}: use one of {', '.join(SOURCE_MODES)}")
-    schwab_login = schwab_login or (lambda: get_client(interactive=False))
+    schwab_login = schwab_login or (lambda: schwab_client.get_client(interactive=False))
     tasty_login = tasty_login or tastytrade_client.get_client
     src = Sources()
     if mode in ("auto", "schwab"):
@@ -205,7 +212,7 @@ def fetch_quotes(src: Sources, stocks: list[str], contracts: list[str]) -> dict:
         wanted = stocks + contracts
         try:
             for i in range(0, len(wanted), SCHWAB_QUOTE_BATCH):
-                raw = quotes(src.schwab, wanted[i:i + SCHWAB_QUOTE_BATCH])
+                raw = schwab_client.quotes(src.schwab, wanted[i:i + SCHWAB_QUOTE_BATCH])
                 out.update({s: slim_schwab(e) for s, e in raw.items()
                             if s in wanted and "quote" in e})
         except Exception as exc:
@@ -374,8 +381,132 @@ def find_put(src: Sources, underlying: str, strike: float, earliest: date):
                 return name, find_put_schwab(client, underlying, strike, earliest)
             return name, find_put_tasty(src, underlying, strike, earliest)
         except Exception as exc:
-            if (name == "schwab" and is_auth_error(exc)) or \
+            if (name == "schwab" and schwab_client.is_auth_error(exc)) or \
                     isinstance(exc, tastytrade_client.TastyAuthError):
                 src.fail(name, "option chain", exc)
             errors.append(f"{name}: {str(exc)[:200]}")
     raise BrokerError("; ".join(errors) or "no quote source available")
+
+
+# ── Option chains (whole chains, for scanning) ─────────────────────────────────
+# {expiry: [row, ...]}, each row {strike, bid, ask, delta, iv (annualized %),
+# open_interest} — the same from either broker. Adjusted (non-standard)
+# contracts are left out: their premium buys a different deliverable.
+
+def option_chain_rows_schwab(client, symbol: str, right: str, to_date: date) -> dict:
+    """Every standard contract of one right through ``to_date``, one Schwab call.
+    {} for a no-chain answer; HTTP errors propagate (the caller's rate limiter
+    needs to see 429/403). from_date is never passed — Schwab 400s when it
+    equals today; the caller filters the near end."""
+    ct = (client.Options.ContractType.PUT if right == "P"
+          else client.Options.ContractType.CALL)
+    data = schwab_client.option_chain(client, symbol, contract_type=ct, to_date=to_date)
+    if data.get("status") != "SUCCESS":
+        return {}
+    out: dict = {}
+    for exp_key, strikes in data.get("putExpDateMap" if right == "P" else "callExpDateMap",
+                                     {}).items():
+        try:                                # keys look like "2026-06-26:1"
+            exp = date.fromisoformat(exp_key.split(":")[0])
+        except ValueError:
+            continue
+        rows = [{"strike": c.get("strikePrice"), "bid": c.get("bid"), "ask": c.get("ask"),
+                 "delta": c.get("delta"), "iv": c.get("volatility"),
+                 "open_interest": c.get("openInterest")}
+                for contracts in strikes.values() for c in contracts
+                if not c.get("nonStandard")]
+        if rows:
+            out[exp] = rows
+    return out
+
+
+# Strikes priced on a tastytrade chain, as a multiple of the stock price. Its
+# chain listing has no prices, so each contract costs a slot in a 100-symbol
+# quote call; this keeps the OTM side a seller looks at plus the near-ATM
+# strikes the IV reading needs, and skips deep ITM and far-OTM wings.
+TASTY_STRIKE_BAND = {"P": (0.40, 1.15), "C": (0.85, 2.50)}
+
+
+def option_chain_rows_tasty(src: Sources, symbol: str, right: str, to_date: date,
+                            price: float | None = None, today: date | None = None) -> dict:
+    """option_chain_rows_schwab from tastytrade: the nested chain lists the
+    contracts, then quote calls (100 per call) price them — bid/ask, delta,
+    IV and open interest all ride in the quote. With ``price``, only strikes in
+    TASTY_STRIKE_BAND are priced. IV arrives as a fraction; it is returned as
+    a percent, like Schwab's."""
+    today = today or date.today()
+    lo, hi = TASTY_STRIKE_BAND[right]
+    side = "put" if right == "P" else "call"
+    wanted: dict[str, tuple[date, float]] = {}
+    for item in src.tastytrade.option_chain(symbol):
+        if item.get("option-chain-type", "Standard") != "Standard":
+            continue
+        for e in item.get("expirations", []):
+            exp = date.fromisoformat(e["expiration-date"])
+            if not today <= exp <= to_date:
+                continue
+            for k in e.get("strikes", []):
+                strike = _num(k.get("strike-price"))
+                if strike is None or not k.get(side):
+                    continue
+                if price and not lo * price <= strike <= hi * price:
+                    continue
+                wanted[k[side]] = (exp, strike)
+    if not wanted:
+        return {}
+    quoted = src.tastytrade.quotes(options=list(wanted))
+    out: dict = {}
+    for sym, (exp, strike) in wanted.items():
+        q = quoted.get(sym)
+        if q is None:
+            continue
+        iv = _num(q.get("volatility"))
+        oi = q.get("open-interest")
+        out.setdefault(exp, []).append({
+            "strike": strike, "bid": _num(q.get("bid")), "ask": _num(q.get("ask")),
+            "delta": _num(q.get("delta")),
+            "iv": round(iv * 100, 4) if iv is not None else None,
+            "open_interest": int(oi) if _num(oi) is not None else None,
+        })
+    return out
+
+
+# ── Instrument type (universe building) ────────────────────────────────────────
+
+# The security part of a tastytrade description follows its last " - ":
+# "Armada Acquisition Corp. III - Warrant", "… - Units". That's the broker
+# reporting the type, not a guess from the ticker string. "Units" must *start*
+# the security part: a partnership's shares are "Common Units Representing
+# Limited Partnership Interests" (PAA, ARLP) or "Depositary Units …" (IEP) —
+# stock to wheel, not SPAC units. The others can sit anywhere: "Tranche 1
+# Warrants" (CORZW), "Contingent Value Rights" (GENVR), "Depositary Shares,
+# each … Series A Preferred".
+_TASTY_TYPE_WORDS = [("warrant", re.compile(r"\bwarrants?\b", re.I)),
+                     ("unit", re.compile(r"^units?\b", re.I)),
+                     ("rights", re.compile(r"\brights?\b", re.I)),
+                     ("preferred", re.compile(r"\bpreferred\b", re.I))]
+
+
+def tasty_reject_kind(item: dict) -> str | None:
+    """None if a tastytrade equity instrument is worth scanning, else why not —
+    the counterpart of the screener's Schwab ``_quote_reject_kind``.
+
+    No ``option-tick-sizes`` means options aren't permitted, so it is
+    "not-optionable". Its presence is weaker than Schwab's ``optionable``: some
+    names carry tick sizes with no listed chain (ABTS), and get through to find
+    an empty chain in the options pass."""
+    if not item.get("active", True):
+        return "inactive"
+    desc = item.get("description") or ""
+    security = desc.rsplit(" - ", 1)[-1].strip() if " - " in desc else ""
+    for kind, pattern in _TASTY_TYPE_WORDS:
+        if pattern.search(security):
+            return kind
+    if not item.get("option-tick-sizes"):
+        return "not-optionable"
+    return None
+
+
+def errors_text(src: Sources) -> str:
+    """'schwab: …; tastytrade: …' for a message, or '' if nothing failed."""
+    return "; ".join(f"{n}: {'; '.join(m)}" for n, m in src.errors.items())

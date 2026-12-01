@@ -50,7 +50,7 @@ _HEADERS = ["Symbol", "Price", "RSI", "BB%"]
 # Per-column help, shown when hovering a column header.
 _HELP = {
     "symbol": "Ticker symbol.",
-    "price":  "Last trade price from Schwab.\n\n"
+    "price":  "Last trade price, from the selected data source.\n\n"
               "On a trading day this live quote is also used as today's closing "
               "bar when computing RSI and BB%, so both track the current price "
               "rather than yesterday's close.",
@@ -103,7 +103,7 @@ def _style_row(table: QTableWidget, r: int, row: dict, cols: list[str]):
         why = ("Not enough history to compute RSI / BB% — excluded from the "
                "Options Scanner.")
         if row.get("note") == "history fetch failed":
-            why = ("Schwab returned no price history for this ticker after "
+            why = ("No price history came back for this ticker after "
                    "retries — RSI / BB% unknown, excluded from the Options "
                    "Scanner. A re-scan usually fills it.")
     for c in range(len(cols)):
@@ -329,8 +329,9 @@ class StockScannerTab(QWidget):
         elastic(self._universe_label)
         self._universe_btn = QPushButton("Update Universe")
         self._universe_btn.setToolTip(
-            "Refresh the scan universe from SEC EDGAR, validated against Schwab "
-            "pricing. Only needed when listings change.")
+            "Refresh the scan universe from SEC EDGAR, validated against the "
+            "selected data source (which names it lists, and which are optionable). "
+            "Only needed when listings change.")
         self._universe_btn.clicked.connect(self._update_universe)
         uni_row.addWidget(self._universe_label, 1)
         uni_row.addWidget(self._universe_btn)
@@ -586,7 +587,7 @@ class StockScannerTab(QWidget):
         self._worker.start()
 
     def _on_universe_progress(self, current: int, total: int):
-        self._universe_label.setText(f"Validating against Schwab … {current:,}/{total:,}")
+        self._universe_label.setText(f"Validating against the broker … {current:,}/{total:,}")
 
     def _on_universe_finished(self, data: dict):
         self._idle()

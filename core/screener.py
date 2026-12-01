@@ -4,7 +4,7 @@ import json
 import threading
 import requests
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 import pandas as pd
@@ -146,6 +146,71 @@ _SCHWAB_AUTH_MSG = (
 )
 
 
+class _FetchAborted(ScreenerError):
+    """_concurrent_fetch gave up on a broker (expired login, or blocked).
+    ``partial`` holds what arrived first, so a caller with a second broker can
+    carry on from there instead of starting over."""
+    def __init__(self, msg, partial=None, auth=False):
+        super().__init__(msg)
+        self.partial = partial or {}
+        self.auth = auth
+
+
+# ── Broker choice ─────────────────────────────────────────────────────────────
+# Every pass takes config["source"]: "auto" (Schwab, then tastytrade for what
+# Schwab couldn't fetch), "schwab" or "tastytrade" (that broker alone, never
+# touching the other). See core/brokers.py.
+
+def _no_broker_msg(src, source: str, what: str) -> str:
+    from core import tastytrade_client
+    parts = []
+    if source in ("auto", "schwab"):
+        parts.append(_SCHWAB_AUTH_MSG if src.schwab_login_expired else
+                     f"Schwab authentication required for {what}. Run "
+                     "'gui-env/bin/python -m core.schwab_client login' once, then retry.")
+    if source in ("auto", "tastytrade"):
+        if "tastytrade" in src.errors:
+            parts.append("tastytrade: " + "; ".join(src.errors["tastytrade"]))
+        elif source == "tastytrade":
+            parts.append(f"tastytrade isn't set up: {tastytrade_client.TASTY_CREDS_FILE} "
+                         "not found (see tastytrade_creds.txt.example).")
+    return " ".join(parts)
+
+
+def _open_brokers(config: dict, what: str, on_log=None):
+    """core.brokers.Sources for config["source"]; ScreenerError if no broker
+    is usable. Broker failures during the pass go to on_log."""
+    from core import brokers
+    source = config.get("source") or "auto"
+    src = brokers.open_sources(source)
+    src.mode = source
+    src.on_error = (lambda line: on_log(f"  {line}")) if on_log else None
+    if not src.live():
+        raise ScreenerError(_no_broker_msg(src, source, what))
+    return src
+
+
+def _require_live(src, what: str) -> None:
+    """Raise if every broker has dropped out mid-pass."""
+    if not src.live():
+        raise ScreenerError(_no_broker_msg(src, getattr(src, "mode", "auto"), what))
+
+
+def _drop_schwab(src, exc: "_FetchAborted", on_log=None) -> None:
+    """Schwab aborted a concurrent fetch; carry on with tastytrade."""
+    if exc.auth:
+        src.schwab_login_expired = True
+    src.errors.setdefault("schwab", []).append(str(exc))
+    src.schwab = None
+    if on_log:
+        on_log(f"  Schwab stopped answering ({exc}) — continuing with tastytrade.")
+
+
+def _broker_label(src) -> str:
+    names = {"schwab": "Schwab", "tastytrade": "tastytrade"}
+    return " + ".join(names[n] for n, _ in src.live())
+
+
 def _fmt_elapsed(seconds: float) -> str:
     """Human-readable elapsed time, e.g. '45.2s' or '1m 23s'."""
     if seconds < 60:
@@ -259,40 +324,58 @@ def calc_hv(closes: pd.Series, period: int = 20) -> float | None:
 
 
 def fetch_history_df(symbol: str, days: int = 180,
-                     intraday_minutes: int | None = None) -> pd.DataFrame:
+                     intraday_minutes: int | None = None,
+                     source: str = "auto") -> pd.DataFrame:
     """OHLCV history for one symbol as a DataFrame indexed by timestamp.
 
     Used by the chart window. ``intraday_minutes`` (1/5/10/15/30) requests
-    intraday candles for the short timeframes; None gives daily candles. Pulls
-    ``days`` of lookback — the caller adds indicator warm-up on top of the
-    window it shows (see chart_window). Requires a cached Schwab token (no interactive login on the GUI thread).
-    Raises ScreenerError if the token is missing or the symbol returns no candles.
+    intraday candles (regular session) for the short timeframes; None gives
+    daily candles. Pulls ``days`` of lookback — the caller adds indicator
+    warm-up on top of the window it shows (see chart_window). ``source`` picks
+    the broker as for the scan passes: Schwab first in "auto", tastytrade's
+    DXLink feed if Schwab fails. Never prompts for a login (it runs off the GUI
+    thread). Raises ScreenerError if no broker is usable or the symbol returns
+    no candles. Times are Eastern wall-clock, tz dropped for plotting.
     """
-    from core import schwab_client
-    try:
-        client = schwab_client.get_client(interactive=False)
-    except (FileNotFoundError, RuntimeError) as e:
-        raise ScreenerError(
-            "Schwab authentication required. Run "
-            "'gui-env/bin/python -m core.schwab_client login' once, then retry."
-        ) from e
-
+    from core import dxlink, schwab_client
+    src = _open_brokers({"source": source}, "chart history")
     start = datetime.now() - timedelta(days=days)
-    if intraday_minutes:
-        data = schwab_client.price_history_intraday(
-            client, symbol, minutes=intraday_minutes, start=start)
-    else:
-        data = schwab_client.price_history_daily(client, symbol, start=start)
-    candles = [c for c in data.get("candles", []) if c.get("close") is not None]
-    if not candles:
-        raise ScreenerError(f"No price history for {symbol}.")
 
-    df = pd.DataFrame(candles)
-    # Schwab stamps candles in UTC epoch ms; show them in Eastern wall-clock time
-    # (so intraday axes read 9:30–16:00), then drop the tz for clean plotting.
-    df["dt"] = (pd.to_datetime(df["datetime"], unit="ms", utc=True)
-                  .dt.tz_convert("America/New_York").dt.tz_localize(None))
-    return df.set_index("dt")[["open", "high", "low", "close", "volume"]].sort_index()
+    if src.schwab is not None:
+        try:
+            if intraday_minutes:
+                data = schwab_client.price_history_intraday(
+                    src.schwab, symbol, minutes=intraday_minutes, start=start)
+            else:
+                data = schwab_client.price_history_daily(src.schwab, symbol, start=start)
+            candles = [c for c in data.get("candles", []) if c.get("close") is not None]
+            if candles:
+                df = pd.DataFrame(candles)
+                # Schwab stamps candles in UTC epoch ms; show them in Eastern
+                # wall-clock time (so intraday axes read 9:30–16:00).
+                df["dt"] = (pd.to_datetime(df["datetime"], unit="ms", utc=True)
+                              .dt.tz_convert("America/New_York").dt.tz_localize(None))
+                return df.set_index("dt")[["open", "high", "low", "close", "volume"]].sort_index()
+        except Exception as e:
+            src.fail("schwab", "history", e)
+            if src.tastytrade is None:
+                raise ScreenerError(_no_broker_msg(src, source, "chart history")
+                                    if src.schwab is None else f"Schwab: {e}") from e
+
+    if src.tastytrade is not None:
+        period = f"{intraday_minutes}m" if intraday_minutes else "1d"
+        bars = dxlink.fetch_candles(src.tastytrade, [symbol], start,
+                                    period=period).get(symbol, [])
+        if bars:
+            df = pd.DataFrame(bars)
+            ts = pd.to_datetime(df["time"], unit="ms", utc=True)
+            # A daily bar is stamped midnight UTC of its trading date: keep that
+            # date (in ET it would read as the evening before). Intraday → ET.
+            df["dt"] = (ts.dt.tz_localize(None) if not intraday_minutes else
+                        ts.dt.tz_convert("America/New_York").dt.tz_localize(None))
+            return df.set_index("dt")[["open", "high", "low", "close", "volume"]].sort_index()
+
+    raise ScreenerError(f"No price history for {symbol}.")
 
 
 def fetch_stock_prices(
@@ -335,41 +418,26 @@ def _fetch_schwab_chain(client, symbol: str, right: str, to_date: date) -> dict:
     """Real-time option chain from Schwab as {expiration_date: DataFrame}.
 
     A single API call per symbol covers every expiration through ``to_date``.
-    Each frame carries strike/bid/ask/delta columns. Returns {} for a genuine
-    no-chain response; HTTP errors propagate so the caller's rate limiter can see
-    429/403. (We never pass from_date — Schwab 400s when it equals today; the near
-    end is filtered by the caller from the returned expirations.)
+    Each frame carries strike/bid/ask/delta/iv/open_interest columns. Returns {}
+    for a genuine no-chain response; HTTP errors propagate so the caller's rate
+    limiter can see 429/403. Adjusted contracts (e.g. IONQ1, deliverable "48
+    IONQ, $1535.23") are dropped: their premium buys a different deliverable,
+    and Schwab gives them no greeks (-999) and a near-empty book.
     """
-    from core import schwab_client
-    ct = (client.Options.ContractType.PUT if right == "P"
-          else client.Options.ContractType.CALL)
-    data = schwab_client.option_chain(client, symbol, contract_type=ct, to_date=to_date)
-    if data.get("status") != "SUCCESS":
-        return {}
+    from core import brokers
+    return {exp: pd.DataFrame(rows) for exp, rows in
+            brokers.option_chain_rows_schwab(client, symbol, right, to_date).items()}
 
-    exp_map = data.get("putExpDateMap" if right == "P" else "callExpDateMap", {})
-    chains: dict[date, pd.DataFrame] = {}
-    for exp_key, strikes in exp_map.items():
-        # keys look like "2026-06-26:1" (date:days-to-expiration)
-        try:
-            exp_d = date.fromisoformat(exp_key.split(":")[0])
-        except ValueError:
-            continue
-        # A strike can list an adjusted contract (e.g. IONQ1, deliverable "48 IONQ,
-        # $1535.23") beside the standard one. Its premium buys a different
-        # deliverable, so it isn't comparable to the 100-share contract — and
-        # Schwab gives it no greeks (-999) and a near-empty book. Drop it.
-        rows = [
-            {"strike": c.get("strikePrice"), "bid": c.get("bid"),
-             "ask": c.get("ask"), "delta": c.get("delta"),
-             "iv": c.get("volatility"),          # annualized IV %, per contract
-             "open_interest": c.get("openInterest")}
-            for contracts in strikes.values() for c in contracts
-            if not c.get("nonStandard")
-        ]
-        if rows:
-            chains[exp_d] = pd.DataFrame(rows)
-    return chains
+
+def _fetch_tasty_chain(src, symbol: str, right: str, to_date: date,
+                       price: float | None) -> dict:
+    """_fetch_schwab_chain from tastytrade — same frames. Its chain listing has
+    no prices, so contracts are quoted 100 per call, and only strikes within
+    brokers.TASTY_STRIKE_BAND of the price (the OTM side a seller looks at,
+    plus near-ATM for the IV reading)."""
+    from core import brokers
+    return {exp: pd.DataFrame(rows) for exp, rows in
+            brokers.option_chain_rows_tasty(src, symbol, right, to_date, price).items()}
 
 
 def snap_expiration(requested: date, available: list[date]) -> date | None:
@@ -531,6 +599,79 @@ def _resolve_priceable(client, edgar_symbols: list[str], on_log=None, on_progres
     return resolved, rejected
 
 
+def _resolve_tasty(tc, edgar_symbols: list[str], on_log=None, on_progress=None,
+                   chunk: int = 200) -> tuple[dict, dict]:
+    """_resolve_priceable from tastytrade's instrument records.
+
+    Same return shape. The type comes from the instrument's description
+    ("… - Warrant", "… - Units") and optionability from option-tick-sizes,
+    via brokers.tasty_reject_kind; preferreds aren't listed by tastytrade at
+    all and fall out as unpriced. Looser than Schwab's ``optionable``: a few
+    names carry tick sizes with no listed chain (ABTS) and pass, to find an
+    empty chain in the options pass.
+    """
+    from core import brokers, tastytrade_client
+    resolved: dict[str, str] = {}
+    rejected: dict[str, str] = {}
+    missing: list[str] = []
+    total = len(edgar_symbols)
+
+    def lookup(symbols):
+        try:
+            return tc.instruments(symbols)
+        except tastytrade_client.TastyAuthError as e:
+            raise ScreenerError(str(e)) from e      # same rule as Schwab: no unvalidated save
+
+    for i in range(0, total, chunk):
+        batch = edgar_symbols[i:i + chunk]
+        try:
+            items = lookup(batch)
+        except ScreenerError:
+            raise
+        except Exception:
+            for s in batch:          # a transient error: keep the batch rather than drop it
+                resolved[s] = s
+            items = None
+        if items is not None:
+            for s in batch:
+                it = items.get(s)
+                if it is None:
+                    missing.append(s)
+                elif (kind := brokers.tasty_reject_kind(it)):
+                    rejected[s] = kind
+                else:
+                    resolved[s] = s
+        if on_progress:
+            on_progress(min(i + chunk, total), total)
+
+    # Dual-class commons: tastytrade uses Schwab's '/' form (BRK-B → BRK/B).
+    candidates = [s for s in missing if _classify_dropped(s) == "class_share"]
+    for i in range(0, len(candidates), chunk):
+        alt = {s: re.sub(r"[-.]", "/", s) for s in candidates[i:i + chunk]}
+        try:
+            items = lookup(list(alt.values()))
+        except ScreenerError:
+            raise
+        except Exception:
+            continue
+        for edgar_sym, t_sym in alt.items():
+            it = items.get(t_sym)
+            if it is None:
+                continue
+            kind = brokers.tasty_reject_kind(it)
+            if kind:
+                rejected[edgar_sym] = kind
+            else:
+                resolved[edgar_sym] = t_sym
+
+    if on_log:
+        recovered = sum(1 for e, s in resolved.items() if e != s)
+        extra = f" ({recovered} dual-class recovered)" if recovered else ""
+        on_log(f"Scannable in tastytrade: {len(resolved)}/{total}{extra}; "
+               f"{len(rejected)} listed but excluded by type/optionability")
+    return resolved, rejected
+
+
 def _classify_dropped(sym: str) -> str:
     """Bucket an *unpriced* EDGAR ticker by its suffix after a -/./ separator.
 
@@ -592,37 +733,51 @@ def _record_dropped(dropped: list[str], on_log=None,
 
 def build_universe(on_log=None, on_progress=None,
                    universe_file: str | Path = UNIVERSE_FILE,
-                   validate: bool = True) -> dict:
-    """Fetch the EDGAR universe, keep what Schwab prices and lists options on.
+                   validate: bool = True, source: str = "auto") -> dict:
+    """Fetch the EDGAR universe, keep what the broker prices and lists options on.
 
-    Returns the saved dict ``{updated, source, count, symbols}``. When Schwab is
-    unavailable (no cached token), saves the unvalidated EDGAR list instead of
-    failing, so the stock scanner still has a universe to work from. The names
-    Schwab rejects are written to DROPPED_FILE with a breakdown by kind.
+    Returns the saved dict ``{updated, source, count, symbols}``. ``source``
+    picks the broker as for the passes: "auto" validates against Schwab and
+    falls back to tastytrade when Schwab can't log in. When no broker is
+    available at all, saves the unvalidated EDGAR list instead of failing, so
+    the stock scanner still has a universe to work from; an expired login met
+    mid-validation raises instead. The names rejected are written to
+    DROPPED_FILE with a breakdown by kind.
     """
     edgar = _fetch_edgar_symbols(on_log)
     if not edgar:
         raise ScreenerError("SEC EDGAR returned no symbols.")
 
     symbols = edgar
-    source  = "SEC EDGAR"
+    label = "SEC EDGAR"
     if validate:
-        try:
-            from core import schwab_client
-            client = schwab_client.get_client(interactive=False)
-        except Exception as e:
-            client = None
+        from core import brokers
+        src = brokers.open_sources(source)
+        src.on_error = on_log
+        resolved = None
+        if src.schwab is not None:
+            try:
+                resolved, rejected = _resolve_priceable(src.schwab, edgar, on_log, on_progress)
+                label = "SEC EDGAR + Schwab optionable"
+            except ScreenerError:
+                if src.tastytrade is None:
+                    raise
+                if on_log:
+                    on_log("  Schwab login expired — validating against tastytrade instead.")
+        if resolved is None and src.tastytrade is not None:
+            resolved, rejected = _resolve_tasty(src.tastytrade, edgar, on_log, on_progress)
+            label = "SEC EDGAR + tastytrade optionable"
+        if resolved is None:
             if on_log:
-                on_log(f"Schwab unavailable ({e}) — saving unvalidated EDGAR list")
-        if client is not None:
-            resolved, rejected = _resolve_priceable(client, edgar, on_log, on_progress)
-            symbols  = sorted(resolved.values())   # Schwab symbols (recovered forms included)
-            source   = "SEC EDGAR + Schwab optionable"
+                on_log(f"No broker available ({brokers.errors_text(src) or 'not set up'}) "
+                       "— saving unvalidated EDGAR list")
+        else:
+            symbols = sorted(resolved.values())    # broker symbols (recovered forms included)
             _record_dropped(sorted(set(edgar) - set(resolved)), on_log, reasons=rejected)
 
     data = {
         "updated": date.today().isoformat(),
-        "source":  source,
+        "source":  label,
         "count":   len(symbols),
         "symbols": symbols,
     }
@@ -858,7 +1013,7 @@ class _RateLimiter:
 
 
 def _concurrent_fetch(keys, call_one, *, workers, start_rate,
-                      on_progress=None, stop_flag=None):
+                      on_progress=None, stop_flag=None, broker: str = "Schwab"):
     """Fetch ``call_one(key)`` for every key concurrently under a shared limiter.
 
     ``call_one`` makes ONE Schwab request and returns its result, raising on HTTP
@@ -868,9 +1023,11 @@ def _concurrent_fetch(keys, call_one, *, workers, start_rate,
     stopped; what had arrived by then is kept on ``limiter.partial``, and keys
     that failed outright on ``limiter.failed``. Raises ScreenerError if
     rate-limited with no success for 30s — measured from the last success, not
-    the start, so a block that sets in mid-scan still trips it.
+    the start, so a block that sets in mid-scan still trips it. Both aborts
+    (that and an expired login) raise _FetchAborted, carrying what had arrived.
+    ``broker`` ("Schwab" or "tastytrade") only words the messages.
     """
-    from core import schwab_client
+    from core import schwab_client, tastytrade_client
     limiter = _RateLimiter(start_rate)
     results: dict = {}
     limiter.partial = results
@@ -889,7 +1046,8 @@ def _concurrent_fetch(keys, call_one, *, workers, start_rate,
                 limiter.recover()
                 return key, value
             except Exception as e:
-                if schwab_client.is_auth_error(e):  # expired token → fatal, stop the scan
+                if (schwab_client.is_auth_error(e)      # expired login → fatal, stop the scan
+                        or isinstance(e, tastytrade_client.TastyAuthError)):
                     auth_error = e
                     break
                 status = getattr(getattr(e, "response", None), "status_code", None)
@@ -929,15 +1087,17 @@ def _concurrent_fetch(keys, call_one, *, workers, start_rate,
             if auth_error is not None:             # expired token → surface it, don't return empty
                 for f in futures:
                     f.cancel()
-                raise ScreenerError(_SCHWAB_AUTH_MSG) from auth_error
+                msg = _SCHWAB_AUTH_MSG if broker == "Schwab" else str(auth_error)
+                raise _FetchAborted(msg, partial=results, auth=True) from auth_error
             # Circuit breaker: rate-limited with no success for 30s = hard block.
             if limiter.hits and time.monotonic() - last_success > 30:
                 for f in futures:
                     f.cancel()
-                raise ScreenerError(
-                    "Schwab is blocking requests (rate limit / temporary cool-off). "
-                    "Wait a few minutes, then retry. If it persists, re-run the "
-                    "Schwab login.")
+                raise _FetchAborted(
+                    f"{broker} is blocking requests (rate limit / temporary cool-off). "
+                    "Wait a few minutes, then retry."
+                    + (" If it persists, re-run the Schwab login." if broker == "Schwab" else ""),
+                    partial=results)
             if on_progress:
                 on_progress(done, total)
     return results, limiter
@@ -1013,14 +1173,8 @@ def run_price_screen(
         except Exception:
             pass
 
-    from core import schwab_client
-    try:
-        client = schwab_client.get_client(interactive=False)
-    except (FileNotFoundError, RuntimeError) as e:
-        raise ScreenerError(
-            "Schwab authentication required for the price screen. Run "
-            "'gui-env/bin/python -m core.schwab_client login' once, then retry."
-        ) from e
+    from core import brokers
+    src = _open_brokers(config, "the price screen", on_log)
 
     # ── Symbol universe ───────────────────────────────────────────────────────
     # Precedence: my stocks → manual watchlist → saved universe.json → EDGAR.
@@ -1044,7 +1198,8 @@ def run_price_screen(
             on_log(f"Using saved universe: {len(all_symbols)} tickers")
 
     if on_log and not mine:
-        on_log(f"Pass 1: price screen — {len(all_symbols)} symbols (batched quotes) …")
+        on_log(f"Pass 1: price screen — {len(all_symbols)} symbols "
+               f"(batched quotes, {_broker_label(src)}) …")
     price_qualified: list[dict] = []
     total   = len(all_symbols)
     skipped = 0
@@ -1058,27 +1213,32 @@ def run_price_screen(
             return []
 
         batch = all_symbols[i:i + chunk]
-        data = None
-        for attempt in range(3):                 # a transient 5xx/timeout retries
-            try:
-                data = schwab_client.quotes(client, batch)
+        # fetch_quotes asks Schwab, then tastytrade for whatever Schwab didn't
+        # price; a broker failure is recorded in src.errors rather than raised.
+        # A new failure with symbols still unpriced is worth a retry — those
+        # may be transient (5xx/timeout), not symbols without a quote.
+        data: dict = {}
+        incomplete = False
+        for attempt in range(3):
+            failures = src.failures
+            data.update(brokers.fetch_quotes(src, [s for s in batch if s not in data], []))
+            _require_live(src, "the price screen")     # every broker gone (expired login)
+            incomplete = src.failures > failures and any(s not in data for s in batch)
+            if not incomplete:
                 break
-            except Exception as e:
-                if schwab_client.is_auth_error(e):
-                    raise ScreenerError(_SCHWAB_AUTH_MSG) from e
-                time.sleep(1.0 * (attempt + 1))
-        if data is None:
+            time.sleep(1.0 * (attempt + 1))
+        if incomplete:
             # Still failing: these symbols weren't screened, which is not the
             # same as having no quote — say so, and don't cache the gap.
             failed_batches += 1
             if on_log:
                 on_log(f"  Quote batch {i // chunk + 1} failed after retries — "
-                       f"{len(batch)} symbols not screened ({batch[0]} … {batch[-1]}).")
-            data = {}
+                       f"{sum(s not in data for s in batch)} symbols not screened "
+                       f"({batch[0]} … {batch[-1]}).")
 
         batch_qualified: list[dict] = []
         for sym in batch:
-            price = data.get(sym, {}).get("quote", {}).get("lastPrice")
+            price = data.get(sym, {}).get("last")
             if price is None:
                 skipped += 1
             elif mine or price_min <= price <= price_max:
@@ -1276,26 +1436,40 @@ def run_technical_filter(
     failed: set[str] = set()
     elapsed = 0.0
     if stale:
-        from core import schwab_client
-        try:
-            client = schwab_client.get_client(interactive=False)
-        except (FileNotFoundError, RuntimeError) as e:
-            raise ScreenerError(
-                "Schwab authentication required for technical history. Run "
-                "'gui-env/bin/python -m core.schwab_client login' once, then retry."
-            ) from e
+        from core import dxlink, schwab_client
+        src = _open_brokers(config, "technical history", on_log)
         hist_start_dt = datetime.combine(hist_start, datetime.min.time())
         # End a day out so today's bar is always returned regardless of the
         # machine's timezone vs. ET; we strip it below and use the live quote.
         end_dt = datetime.combine(today + timedelta(days=1), datetime.min.time())
         ET = ZoneInfo("America/New_York")
 
+        def _keep(sym, closes, last_date):
+            # Evaluate as the history arrives so qualifying symbols stream into
+            # the GUI list instead of waiting for every fetch.
+            if on_found:
+                cand = _evaluate_candidate(sym, closes, price_lookup, **filter_kw)
+                if cand:
+                    on_found([cand])
+            return closes, last_date
+
+        def _save_partial(partial: dict) -> None:
+            # Keep what was fetched before a Stop: the next scan would otherwise
+            # pay for every one of those requests again.
+            for sym, (closes, last_date) in partial.items():
+                if last_date and len(closes) >= bb_period + 1:
+                    store[sym] = {"last": last_date, "days": HISTORY_DAYS,
+                                  "closes": closes}
+            _save_history_store(store, store_path)
+            if on_log:
+                on_log(f"Stopped by user — kept {len(partial)} histories fetched so far.")
+
         # Schwab's price-history endpoint is single-symbol, so we can't batch — but
         # the calls are independent network I/O, so fetch them concurrently behind
         # the shared self-tuning limiter.
         def _fetch_history(sym):
             data = schwab_client.price_history_daily(
-                client, sym, start=hist_start_dt, end=end_dt)
+                src.schwab, sym, start=hist_start_dt, end=end_dt)
             # Keep daily closes *through yesterday* (ET); today's still-forming bar
             # is dropped here and replaced by the live quote in _evaluate_candidate,
             # so the indicators track the exact current price without double-counting.
@@ -1307,39 +1481,65 @@ def run_technical_filter(
             closes    = [c["close"] for c in kept]
             last_date = (datetime.fromtimestamp(kept[-1]["datetime"] / 1000, ET)
                          .date().isoformat()) if kept else None
-            # Evaluate as the history arrives so qualifying symbols stream into the
-            # GUI list instead of waiting for every fetch.
-            if on_found:
-                cand = _evaluate_candidate(sym, closes, price_lookup, **filter_kw)
-                if cand:
-                    on_found([cand])
-            return closes, last_date
+            return _keep(sym, closes, last_date)
 
         def _prog(done, _total):
             if on_progress:
                 on_progress(len(fresh) + done, n_total)
 
         fetch_start = time.monotonic()
-        fetched, limiter = _concurrent_fetch(
-            stale, _fetch_history,
-            workers=_FETCH_WORKERS, start_rate=_FETCH_START_RATE,
-            on_progress=_prog, stop_flag=stop_flag)
-        if fetched is None:                          # user stopped
-            # Keep what was fetched: the next scan would otherwise pay for
-            # every one of those requests again.
-            for sym, (closes, last_date) in limiter.partial.items():
-                if last_date and len(closes) >= bb_period + 1:
-                    store[sym] = {"last": last_date, "days": HISTORY_DAYS,
-                                  "closes": closes}
-            _save_history_store(store, store_path)
+        remaining = list(stale)
+        if src.schwab is not None:
+            try:
+                got, limiter = _concurrent_fetch(
+                    remaining, _fetch_history,
+                    workers=_FETCH_WORKERS, start_rate=_FETCH_START_RATE,
+                    on_progress=_prog, stop_flag=stop_flag)
+            except _FetchAborted as e:
+                if src.tastytrade is None:
+                    raise
+                _drop_schwab(src, e, on_log)
+                got, limiter = dict(e.partial), None
+            if got is None:                          # user stopped
+                _save_partial(limiter.partial)
+                return []
+            fetched.update(got)
+            if limiter is not None and limiter.hits and on_log:
+                on_log(f"Schwab rate-limited {limiter.hits}× — auto-throttled to "
+                       f"~{limiter.rate:.0f} req/s (recovers automatically).")
+            remaining = [s for s in stale if s not in fetched]
+
+        # tastytrade: everything when it's the only broker, else what Schwab
+        # couldn't fetch. Its history comes over the DXLink stream, many
+        # symbols per connection, not one request each.
+        if remaining and src.tastytrade is not None:
             if on_log:
-                on_log(f"Stopped by user — kept {len(limiter.partial)} histories fetched so far.")
-            return []
-        failed = set(limiter.failed)
+                on_log(f"  Fetching {len(remaining)} histories from tastytrade (DXLink) …")
+            base = len(fetched)
+
+            def _on_symbol(sym, bars):
+                # A daily bar is stamped midnight UTC of its trading date — read
+                # the date in UTC (in ET it's the evening before).
+                kept = [b for b in bars
+                        if datetime.fromtimestamp(b["time"] / 1000, timezone.utc).date() < et_today]
+                closes = [b["close"] for b in kept]
+                last_date = (datetime.fromtimestamp(kept[-1]["time"] / 1000, timezone.utc)
+                             .date().isoformat()) if kept else None
+                fetched[sym] = _keep(sym, closes, last_date)
+                _prog(len(fetched), n_total)
+
+            try:
+                dxlink.fetch_candles(src.tastytrade, remaining, hist_start_dt,
+                                     on_symbol=_on_symbol, stop_flag=stop_flag)
+            except Exception as e:
+                src.fail("tastytrade", "history", e)
+            if stop_flag and stop_flag():
+                _save_partial(fetched)
+                return []
+            if on_log:
+                on_log(f"  tastytrade returned {len(fetched) - base} of {len(remaining)}.")
+        failed = set(stale) - set(fetched)
         elapsed = time.monotonic() - fetch_start
-        if limiter.hits and on_log:
-            on_log(f"Schwab rate-limited {limiter.hits}× — auto-throttled to "
-                   f"~{limiter.rate:.0f} req/s (recovers automatically).")
 
     # ── Merge reused + freshly fetched closes; persist the store ──────────────
     # Stored closes run through yesterday; the live bar is appended at evaluation,
@@ -1483,20 +1683,14 @@ def run_options_filter(
     results = []
     total   = len(candidates)
 
-    # Option chains come from Schwab (real-time); authenticate once. The scanner
-    # runs off the main thread, so never block on stdin — require a cached token.
-    from core import schwab_client
-    try:
-        client = schwab_client.get_client(interactive=False)
-    except (FileNotFoundError, RuntimeError) as e:
-        raise ScreenerError(
-            "Schwab authentication required for option chains. Run "
-            "'gui-env/bin/python -m core.schwab_client login' once, then retry."
-        ) from e
+    # Option chains come from the broker(s) config["source"] picks; the scanner
+    # runs off the main thread, so never block on stdin — require a cached login.
+    src = _open_brokers(config, "option chains", on_log)
 
     if on_log:
         label = f"{'Put' if right == 'P' else 'Call'} {'sells' if side == 'sell' else 'buys'}"
-        on_log(f"Scanning {label} chains (Schwab real-time) for {total} candidates …")
+        on_log(f"Scanning {label} chains ({_broker_label(src)} real-time) "
+               f"for {total} candidates …")
 
     # Weekly-vs-monthly is a stable per-symbol property, cached across scans
     # (build_universe clears it). Drop known monthly-only names up front so we
@@ -1530,64 +1724,98 @@ def run_options_filter(
         return base_horizon
 
     fetch_start = time.monotonic()
-    fetched, limiter = _concurrent_fetch(
-        [row["symbol"] for row in candidates],
-        lambda sym: _fetch_schwab_chain(client, sym, right, _horizon_for(sym)),
-        workers=_FETCH_WORKERS, start_rate=_FETCH_START_RATE,
-        on_progress=on_progress, stop_flag=stop_flag)
-    if fetched is None:                              # user stopped
-        if on_log:
-            on_log("Stopped by user.")
-        return []
-    elapsed = time.monotonic() - fetch_start
-    if limiter.hits and on_log:
-        on_log(f"Schwab rate-limited {limiter.hits}× — auto-throttled to "
-               f"~{limiter.rate:.0f} req/s (recovers automatically).")
-    # Schwab sometimes answers with -999 in every volatility field — a 200 the
-    # rate limiter can't see, so it sails through as a valid chain. Losing the
-    # near-ATM IV costs the σ-cushion, the IV band and IV/HV all at once, and it
-    # clusters on whatever is fetched late in a run. Give those one more try.
+    syms = [row["symbol"] for row in candidates]
     price_by_sym = {row["symbol"]: row["price"] for row in candidates}
+    fetched: dict = {}
+    if src.schwab is not None:
+        try:
+            got, limiter = _concurrent_fetch(
+                syms,
+                lambda sym: _fetch_schwab_chain(src.schwab, sym, right, _horizon_for(sym)),
+                workers=_FETCH_WORKERS, start_rate=_FETCH_START_RATE,
+                on_progress=on_progress, stop_flag=stop_flag)
+        except _FetchAborted as e:
+            if src.tastytrade is None:
+                raise
+            _drop_schwab(src, e, on_log)
+            got, limiter = dict(e.partial), None
+        if got is None:                              # user stopped
+            if on_log:
+                on_log("Stopped by user.")
+            return []
+        fetched = got
+        if limiter is not None and limiter.hits and on_log:
+            on_log(f"Schwab rate-limited {limiter.hits}× — auto-throttled to "
+                   f"~{limiter.rate:.0f} req/s (recovers automatically).")
+        # Schwab sometimes answers with -999 in every volatility field — a 200 the
+        # rate limiter can't see, so it sails through as a valid chain. Losing the
+        # near-ATM IV costs the σ-cushion, the IV band and IV/HV all at once, and it
+        # clusters on whatever is fetched late in a run. Give those one more try.
+        def _has_usable_iv(sym: str, chains: dict | None) -> bool:
+            px = price_by_sym.get(sym)
+            return bool(chains) and any(
+                _atm_iv(df, px) is not None for df in chains.values())
 
-    def _has_usable_iv(sym: str, chains: dict | None) -> bool:
-        px = price_by_sym.get(sym)
-        return bool(chains) and any(
-            _atm_iv(df, px) is not None for df in chains.values())
+        retry = sorted(s for s, ch in fetched.items() if ch and not _has_usable_iv(s, ch))
+        if retry and not any(_has_usable_iv(s, ch) for s, ch in fetched.items() if ch):
+            # Not one symbol in the whole run came back with an IV, so this is not
+            # the clustering the retry was written for — refetching every chain
+            # would double the API calls to recover nothing.
+            holiday = _weekday_holiday_name(today)
+            if on_log:
+                on_log(
+                    f"  No usable IV on any of {len(retry)} symbols"
+                    + (f" — the market is closed today ({holiday}) and Schwab "
+                       f"returns -999 in every greek field."
+                       if holiday else
+                       " — Schwab is returning -999 across the board.")
+                    + " IV, σ-cushion and IV/HV will be blank for this scan; "
+                      "HV is unaffected. Skipping the retry pass.")
+            retry = []
+        if retry and src.schwab is not None:        # not if Schwab just dropped out
+            if on_log:
+                on_log(f"  {len(retry)} symbol(s) came back with no usable IV "
+                       f"({', '.join(retry[:8])}{' …' if len(retry) > 8 else ''}) — retrying")
+            again, _ = _concurrent_fetch(
+                retry,
+                lambda sym: _fetch_schwab_chain(src.schwab, sym, right, _horizon_for(sym)),
+                workers=_FETCH_WORKERS, start_rate=_FETCH_START_RATE,
+                stop_flag=stop_flag)
+            recovered = 0
+            for sym, ch in (again or {}).items():
+                if _has_usable_iv(sym, ch):
+                    fetched[sym] = ch
+                    recovered += 1
+            still = [s for s in retry if not _has_usable_iv(s, fetched.get(s))]
+            if on_log:
+                on_log(f"  recovered IV for {recovered} of {len(retry)}"
+                       + (f"; still missing: {', '.join(still)}" if still else ""))
 
-    retry = sorted(s for s, ch in fetched.items() if ch and not _has_usable_iv(s, ch))
-    if retry and not any(_has_usable_iv(s, ch) for s, ch in fetched.items() if ch):
-        # Not one symbol in the whole run came back with an IV, so this is not
-        # the clustering the retry was written for — refetching every chain
-        # would double the API calls to recover nothing.
-        holiday = _weekday_holiday_name(today)
+    # tastytrade: every chain when it's the only broker, else the ones Schwab
+    # couldn't fetch. A chain Schwab answered as empty stays empty.
+    remaining = [sym for sym in syms if sym not in fetched]
+    if remaining and src.tastytrade is not None:
         if on_log:
-            on_log(
-                f"  No usable IV on any of {len(retry)} symbols"
-                + (f" — the market is closed today ({holiday}) and Schwab "
-                   f"returns -999 in every greek field."
-                   if holiday else
-                   " — Schwab is returning -999 across the board.")
-                + " IV, σ-cushion and IV/HV will be blank for this scan; "
-                  "HV is unaffected. Skipping the retry pass.")
-        retry = []
-    if retry:
-        if on_log:
-            on_log(f"  {len(retry)} symbol(s) came back with no usable IV "
-                   f"({', '.join(retry[:8])}{' …' if len(retry) > 8 else ''}) — retrying")
-        again, _ = _concurrent_fetch(
-            retry,
-            lambda sym: _fetch_schwab_chain(client, sym, right, _horizon_for(sym)),
-            workers=_FETCH_WORKERS, start_rate=_FETCH_START_RATE,
-            stop_flag=stop_flag)
-        recovered = 0
-        for sym, ch in (again or {}).items():
-            if _has_usable_iv(sym, ch):
-                fetched[sym] = ch
-                recovered += 1
-        still = [s for s in retry if not _has_usable_iv(s, fetched.get(s))]
-        if on_log:
-            on_log(f"  recovered IV for {recovered} of {len(retry)}"
-                   + (f"; still missing: {', '.join(still)}" if still else ""))
+            on_log(f"  Fetching {len(remaining)} chains from tastytrade …")
+        base = len(fetched)
+        try:
+            got, _ = _concurrent_fetch(
+                remaining,
+                lambda sym: _fetch_tasty_chain(src, sym, right, _horizon_for(sym),
+                                               price_by_sym.get(sym)),
+                workers=_FETCH_WORKERS, start_rate=_FETCH_START_RATE,
+                on_progress=lambda d, t: on_progress and on_progress(base + d, total),
+                stop_flag=stop_flag, broker="tastytrade")
+        except _FetchAborted as e:
+            if on_log:
+                on_log(f"  tastytrade stopped answering ({e}).")
+            got = dict(e.partial)
+        if got is None:                              # user stopped
+            if on_log:
+                on_log("Stopped by user.")
+            return []
+        fetched.update(got)
+    elapsed = time.monotonic() - fetch_start
 
     if on_log:
         on_log(f"Fetched {len(fetched)}/{total} chains in {_fmt_elapsed(elapsed)} "
