@@ -65,13 +65,14 @@ class FakeTastySession:
     way tastytrade does (string prices, unknown symbols omitted)."""
 
     def __init__(self, positions=None, token_status=200, quotes=None, chains=None,
-                 fail=None, accounts=None):
+                 fail=None, accounts=None, instruments=None):
         self.headers = {}
         self.positions = positions or {}    # {account number: [items]}
         self.accounts = accounts            # raw account dicts; default from positions
         self.token_status = token_status
         self.quotes = quotes or {}          # {symbol: raw item}
         self.chains = chains or {}          # {underlying: [chain items]}
+        self.instruments = instruments or {}  # {symbol: equity instrument}
         self.fail = fail                    # exception raised by every GET
         self.posts, self.gets = [], []
 
@@ -92,6 +93,12 @@ class FakeTastySession:
             assert len(params) <= tt.QUOTE_BATCH
             return _HttpResp({"data": {"items": [
                 self.quotes[sym] for _, sym in params if sym in self.quotes]}})
+        if url.endswith("/instruments/equities"):
+            assert len(params) <= tt.INSTRUMENT_BATCH
+            return _HttpResp({"data": {"items": [
+                self.instruments[sym] for _, sym in params if sym in self.instruments]}})
+        if url.endswith("/api-quote-tokens"):
+            return _HttpResp({"data": {"token": "QT", "dxlink-url": "wss://fake/realtime"}})
         if url.endswith("/nested"):
             und = url.rsplit("/", 2)[-2]
             return _HttpResp({"data": {"items": self.chains.get(und, [])}})
@@ -137,3 +144,61 @@ def _chain(*expiries):
             {"strike-price": f"{k:.1f}",
              "put": f"X     {e:%y%m%d}P{round(k * 1000):08d}"} for k in ks]}
         for e, ks in expiries]}]
+
+
+def _inst(sym, desc, optionable=True, active=True):
+    """A tastytrade /instruments/equities item."""
+    it = {"symbol": sym, "description": desc, "active": active}
+    if optionable:
+        it["option-tick-sizes"] = [{"value": "0.01"}]
+    return it
+
+
+class FakeDXLink:
+    """A scripted DXLink WebSocket for core.dxlink.fetch_candles.
+
+    Replies to each handshake step only once that step is sent (as the real
+    server does), then answers a FEED_SUBSCRIPTION with ``bars`` — {symbol:
+    [(epoch ms, close), ...]} — oldest first, the last event flagged
+    SNAPSHOT_END. A symbol absent from ``bars`` is silent, like a dead ticker.
+    """
+
+    def __init__(self, bars):
+        self.bars = bars
+        self.sent, self.queue = [], []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def send(self, text):
+        import json as _json
+        m = _json.loads(text)
+        self.sent.append(m)
+        t = m["type"]
+        if t == "SETUP":
+            self.queue.append({"type": "AUTH_STATE", "channel": 0, "state": "UNAUTHORIZED"})
+        elif t == "AUTH":
+            self.queue.append({"type": "AUTH_STATE", "channel": 0, "state": "AUTHORIZED"})
+        elif t == "CHANNEL_REQUEST":
+            self.queue.append({"type": "CHANNEL_OPENED", "channel": 1})
+        elif t == "FEED_SUBSCRIPTION" and "add" in m:
+            for sub in m["add"]:
+                sym = sub["symbol"].split("{", 1)[0]
+                if sym not in self.bars:
+                    continue
+                series = self.bars[sym]
+                events = [{"eventType": "Candle", "eventSymbol": sub["symbol"], "time": ts,
+                           "open": c, "high": c, "low": c, "close": c, "volume": 100.0,
+                           "eventFlags": 0x08 if k == len(series) - 1 else 0}
+                          for k, (ts, c) in enumerate(series)]
+                self.queue.append({"type": "FEED_DATA", "channel": 1, "data": events})
+
+    def recv(self, timeout=None):
+        import json as _json
+        if not self.queue:
+            raise TimeoutError
+        return _json.dumps(self.queue.pop(0))
+

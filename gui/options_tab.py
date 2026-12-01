@@ -55,7 +55,7 @@ _HELP = {
                   "Premium itself is the bid when selling, the ask when buying. "
                   "The dollar figure is in the Claude export; multiply it by 100 "
                   "for the cash per contract.",
-    "delta":      "Option delta, from Schwab's chain.\n\nFor a short put its "
+    "delta":      "Option delta, from the broker's chain.\n\nFor a short put its "
                   "absolute value approximates the chance of finishing in the "
                   "money: −0.20 ≈ 20%. It's also how much the contract price "
                   "moves per $1 move in the stock.",

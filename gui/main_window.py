@@ -1,4 +1,7 @@
+from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import QMainWindow, QTabWidget
+
+from . import data_source
 
 from .stock_tab   import StockScannerTab
 from .options_tab import OptionsScannerTab
@@ -22,4 +25,6 @@ class MainWindow(QMainWindow):
         tabs.addTab(stock_tab,   "Stock Scanner")
         tabs.addTab(options_tab, "Options Scanner")
         tabs.addTab(lso_tab,     "LSO Analysis")
+        # One data-source choice for every tab and the chart window.
+        tabs.setCornerWidget(data_source.make_selector(tabs), Qt.Corner.TopRightCorner)
         self.setCentralWidget(tabs)

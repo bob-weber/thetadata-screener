@@ -1,7 +1,7 @@
 """Standalone price / Bollinger Bands / RSI chart for a single symbol.
 
 Opened from the LSO Analysis tab by clicking a ticker. Fetches history from
-Schwab off the UI thread and draws an embedded matplotlib chart: price with
+the selected data source (Schwab, or tastytrade's DXLink feed) off the UI thread and draws an embedded matplotlib chart: price with
 Bollinger Bands on top, RSI(14) below. A timeframe selector switches between
 intraday (1D/1W) and daily (1M–1Y) candles.
 """
@@ -20,6 +20,8 @@ from PyQt6.QtCore import QThread, pyqtSignal, Qt
 import pandas as pd
 
 from core import screener
+
+from . import data_source
 
 _BB_PERIOD  = 20
 _BB_STD     = 2.0
@@ -55,6 +57,7 @@ class _HistoryWorker(QThread):
         self._days    = days
         self._minutes = minutes
         self._req_id  = req_id
+        self._source  = data_source.current()
 
     def run(self):
         try:
@@ -66,7 +69,8 @@ class _HistoryWorker(QThread):
             warm = _WARMUP_DAYS_DAILY if self._minutes is None else (
                 _WARMUP_DAYS_INTRADAY_SHORT if self._minutes <= 5 else _WARMUP_DAYS_INTRADAY)
             df    = screener.fetch_history_df(self._symbol, days=self._days + warm,
-                                              intraday_minutes=self._minutes)
+                                              intraday_minutes=self._minutes,
+                                              source=self._source)
             close = df["close"]
             sma, upper, lower = screener.calc_bb_bands(close, _BB_PERIOD, _BB_STD)
             rsi   = screener.calc_rsi_series(close, _RSI_PERIOD)

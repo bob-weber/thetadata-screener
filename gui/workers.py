@@ -6,6 +6,7 @@ from PyQt6.QtCore import QThread, pyqtSignal
 
 from core.screener import otm_pct as screener_otm_pct
 
+from . import data_source
 from .account_store import write_json
 
 OPTIONS_RESULTS_CACHE = "options_results_cache.json"
@@ -14,11 +15,15 @@ _OPT_CACHE_KEYS = ["date", "expiration_date", "right", "side",
 
 
 class UniverseWorker(QThread):
-    """Refresh the scan universe — SEC EDGAR list validated against Schwab pricing."""
+    """Refresh the scan universe — SEC EDGAR list validated against the selected broker."""
     log_msg  = pyqtSignal(str)
     progress = pyqtSignal(int, int)
     finished = pyqtSignal(dict)
     error    = pyqtSignal(str)
+
+    def __init__(self):
+        super().__init__()
+        self._source = data_source.current()
 
     def run(self):
         from core.screener import build_universe, ScreenerError
@@ -26,6 +31,7 @@ class UniverseWorker(QThread):
             data = build_universe(
                 on_log=self.log_msg.emit,
                 on_progress=lambda c, t: self.progress.emit(c, t),
+                source=self._source,
             )
             self.finished.emit(data)
         except ScreenerError as e:
@@ -54,7 +60,7 @@ class StockScanWorker(QThread):
 
     def __init__(self, config: dict, watchlist_file: str | None = None):
         super().__init__()
-        self._config    = config
+        self._config    = {"source": data_source.current(), **config}
         self._watchlist = watchlist_file
         self._stop      = False
 
@@ -113,7 +119,7 @@ class OptionsWorker(QThread):
 
     def __init__(self, config: dict, reject: set[str] | None = None):
         super().__init__()
-        self._config = config
+        self._config = {"source": data_source.current(), **config}
         self._reject = {s.upper() for s in reject} if reject else set()
         self._stop   = False
 
