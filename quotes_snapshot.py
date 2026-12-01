@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Dump Schwab stock quotes and open short options as JSON — for roll checks
+"""Dump stock quotes and open short options as JSON — for roll checks
 and the morning brief.
 
-Uses the same cached token as the screener (``core.schwab_client``) and never
-prompts for login. Open positions come from Schwab's Accounts API (all
-accounts the token can see), so there is no position list to maintain:
+Two sources, Schwab and tastytrade, either of which can fail without stopping
+the run. Schwab uses the same cached token as the screener
+(``core.schwab_client``) and never prompts for login; tastytrade is used when
+tastytrade_creds.txt exists (``core.tastytrade_client``). Open positions come
+from every account both can see, so there is no position list to maintain:
 
     <venv python> quotes_snapshot.py                      # → quotes_snapshot.json
     <venv python> quotes_snapshot.py MU UPST VST          # plus extra tickers
@@ -22,19 +24,19 @@ underlying. "options" holds each SHORT option (long options such as LEAPs are
 skipped) with intrinsic and time value:
 put intrinsic = max(0, strike - underlying last), call = max(0, last - strike),
 time_value = mark - intrinsic (not clamped; can dip below 0 on deep ITM lines).
-If the positions call fails, the quotes are still written and the reason is
-in "positions_error".
+Every quote, option row and roll target carries "source": "schwab" or
+"tastytrade". Schwab is asked first; tastytrade quotes whatever Schwab didn't
+return — everything, if Schwab is down — and supplies roll-target chains when
+Schwab's fail. A source that failed is listed in "source_errors" with the
+reason (an expired Schwab login gives the login command), and the run carries
+on with the other. Symbols neither source priced are in "missing".
 
 "contracts" holds any extra contracts given with -c/--contract, in compact
 form UNDERLYING:YYMMDD[P|C]STRIKE (e.g. KTOS:261211C33, MU:261231P955) — the
 same fields as "options" with account "quote" and qty 0 — for pricing call
 roll-ups or any line the automatic roll targets don't cover.
 
-tastytrade positions are added when tastytrade_creds.txt exists (see
-core/tastytrade_client.py). Their accounts read "TT ...NNN" unless named in
-TASTY_ACCOUNT_NAMES; quotes and roll targets for them still come from Schwab.
-A tastytrade failure is reported in "tastytrade_error" and never changes the
-exit code.
+tastytrade accounts read "TT ...NNN" unless named in TASTY_ACCOUNT_NAMES.
 
 Short PUTS that need a roll also get a "roll_target" (skip with --no-targets):
 a put >= 5% ITM, or one expiring this week that is ITM or within 3% OTM, is
@@ -56,9 +58,10 @@ belongs to its week's Friday), at least 1; min_credit is the
 0.3%-of-strike-per-week marker for those weeks.
 
 Symbol files: one or more tickers per line, '#' starts a comment.
-Exit codes: 0 ok, 1 other failure, 2 Schwab login expired (re-run
-``<venv python> -m core.schwab_client login`` from the repo root; the
-message printed on exit 2 gives the exact command for this machine).
+Exit codes: 0 when anything was priced — even if one source failed, which
+"source_errors" and the summary line report (an expired Schwab login prints
+the exact ``-m core.schwab_client login`` command for this machine). Nothing
+priced at all: 2 if the Schwab login had expired, else 1.
 """
 
 from __future__ import annotations
@@ -118,10 +121,11 @@ def _python_cmd() -> str:
     return cmd
 
 
-def _slim(entry: dict) -> dict:
+def _slim_schwab(entry: dict) -> dict:
     """Keep the fields a roll check / brief actually uses."""
     q = entry.get("quote", {})
     return {
+        "source":        "schwab",
         "last":          q.get("lastPrice"),               # incl. extended hours
         "regular_last":  q.get("regularMarketLastPrice"),  # regular session only
         "bid":           q.get("bidPrice"),
@@ -134,6 +138,109 @@ def _slim(entry: dict) -> dict:
         "volume":        q.get("totalVolume"),
         "quote_time":    _ms_to_iso(q.get("quoteTime")),
     }
+
+
+def _num(x):
+    try:
+        return None if x in (None, "") else float(x)
+    except (TypeError, ValueError):
+        return None
+
+
+def _slim_tasty(it: dict) -> dict:
+    """A tastytrade /market-data/by-type item in _slim_schwab's shape.
+    Its prices arrive as strings; change_pct is computed, as Schwab's is,
+    from last against the previous close."""
+    last, prev, vol = _num(it.get("last")), _num(it.get("prev-close")), _num(it.get("volume"))
+    return {
+        "source":        "tastytrade",
+        "last":          last,                       # incl. extended hours
+        "regular_last":  _num(it.get("last-mkt")),   # regular session only
+        "bid":           _num(it.get("bid")),
+        "ask":           _num(it.get("ask")),
+        "mark":          _num(it.get("mark")),
+        "prev_close":    prev,
+        "change_pct":    round((last - prev) / prev * 100, 4) if last is not None and prev else None,
+        "high_52w":      _num(it.get("year-high-price")),
+        "low_52w":       _num(it.get("year-low-price")),
+        "volume":        int(vol) if vol is not None else None,
+        "quote_time":    it.get("updated-at"),
+    }
+
+
+# ── Data sources ───────────────────────────────────────────────────────────────
+
+class Sources:
+    """The two brokers, either of which may be missing or fail mid-run.
+
+    ``schwab`` / ``tastytrade`` hold a client, or None once that source is
+    unusable. ``fail()`` records why under ``errors[name]`` (written to the
+    output as "source_errors") and drops the client only on an auth failure —
+    a 503 on one chain call shouldn't stop the next one from trying.
+    """
+
+    NAMES = ("schwab", "tastytrade")
+
+    def __init__(self, schwab=None, tastytrade=None):
+        self.schwab, self.tastytrade = schwab, tastytrade
+        self.errors: dict[str, list[str]] = {}
+        self.schwab_login_expired = False
+        self._chains: dict = {}             # tastytrade nested chains per underlying
+
+    def live(self):
+        return [(n, getattr(self, n)) for n in self.NAMES if getattr(self, n) is not None]
+
+    def fail(self, name: str, stage: str, exc: Exception) -> None:
+        if name == "schwab":
+            auth = is_auth_error(exc) or "No Schwab token" in str(exc)
+        else:
+            auth = isinstance(exc, tastytrade_client.TastyAuthError)
+        if auth and name == "schwab":
+            self.schwab_login_expired = True
+            msg = (f"login expired — from {ROOT} run: "
+                   f"{_python_cmd()} -m core.schwab_client login")
+        elif auth:
+            msg = str(exc)                  # already says to make a new grant
+        else:
+            msg = f"{stage}: {str(exc)[:200]}"
+        if stage == "login":
+            auth = True                     # no client to keep
+        msgs = self.errors.setdefault(name, [])
+        if msg not in msgs:
+            msgs.append(msg)
+            print(f"{name} failed — {msg}", file=sys.stderr)
+        if auth:
+            setattr(self, name, None)
+
+    def tasty_chain(self, underlying: str) -> list[dict]:
+        if underlying not in self._chains:
+            self._chains[underlying] = self.tastytrade.option_chain(underlying)
+        return self._chains[underlying]
+
+
+def fetch_quotes(src: Sources, stocks: list[str], contracts: list[str]) -> dict:
+    """{symbol: slim quote} from Schwab first, then tastytrade for whatever
+    Schwab didn't return — all of it, when Schwab is down."""
+    out: dict = {}
+    if src.schwab is not None:
+        wanted = stocks + contracts
+        try:
+            for i in range(0, len(wanted), BATCH):
+                raw = quotes(src.schwab, wanted[i:i + BATCH])
+                out.update({s: _slim_schwab(e) for s, e in raw.items()
+                            if s in wanted and "quote" in e})
+        except Exception as exc:
+            src.fail("schwab", "quotes", exc)
+    rest_s = [s for s in stocks if s not in out]
+    rest_c = [c for c in contracts if c not in out]
+    if (rest_s or rest_c) and src.tastytrade is not None:
+        try:
+            raw = src.tastytrade.quotes(equities=rest_s, options=rest_c)
+            out.update({s: _slim_tasty(it) for s, it in raw.items()
+                        if s in rest_s or s in rest_c})
+        except Exception as exc:
+            src.fail("tastytrade", "quotes", exc)
+    return out
 
 
 # ── Positions (Accounts API) ───────────────────────────────────────────────────
@@ -224,9 +331,9 @@ def _fetch_tasty_positions(tc) -> tuple[list[str], list[dict]]:
     return stocks, options
 
 
-def _option_row(pos: dict, oq: dict | None, und_last, today: date) -> dict:
-    q = (oq or {}).get("quote", {})
-    bid, ask, mark = q.get("bidPrice"), q.get("askPrice"), q.get("mark")
+def _option_row(pos: dict, q: dict | None, und_last, today: date) -> dict:
+    q = q or {}
+    bid, ask, mark = q.get("bid"), q.get("ask"), q.get("mark")
     intrinsic = time_value = None
     if und_last is not None:
         diff = pos["strike"] - und_last if pos["type"] == "P" else und_last - pos["strike"]
@@ -240,6 +347,7 @@ def _option_row(pos: dict, oq: dict | None, und_last, today: date) -> dict:
         "qty": pos["qty"], "bid": bid, "ask": ask, "mark": mark,
         "underlying_last": und_last, "intrinsic": intrinsic,
         "time_value": time_value, "dte": (pos["expiry"] - today).days,
+        "source": q.get("source"),
     }
 
 
@@ -310,15 +418,48 @@ def _fetch_put(client, underlying: str, strike: float, earliest: date):
     return best
 
 
-def _roll_target(client, row: dict, weeks: int, friday: date) -> dict:
+def _fetch_put_tasty(src: Sources, underlying: str, strike: float, earliest: date):
+    """_fetch_put from tastytrade: the chain listing picks the contract, then
+    one quote call prices it. Same window: on/after `earliest`, ≤ 8 days later."""
+    best = None
+    for item in src.tasty_chain(underlying):
+        if item.get("option-chain-type", "Standard") != "Standard":
+            continue                        # adjusted chains after corporate actions
+        for e in item.get("expirations", []):
+            exp = date.fromisoformat(e["expiration-date"])
+            if not earliest <= exp <= earliest + timedelta(days=8):
+                continue
+            for k in e.get("strikes", []):
+                if k.get("put") and abs(float(k["strike-price"]) - strike) < 1e-6:
+                    if best is None or exp < best[0]:
+                        best = (exp, k["put"])
+    if best is None:
+        return None
+    exp, sym = best
+    q = _slim_tasty(src.tastytrade.quotes(options=[sym]).get(sym, {}))
+    return exp, {"symbol": sym, "bid": q["bid"], "ask": q["ask"], "mark": q["mark"]}
+
+
+def _roll_target(src: Sources, row: dict, weeks: int, friday: date) -> dict:
     target_date = friday + timedelta(weeks=weeks)
-    try:
-        found = _fetch_put(client, row["underlying"], row["strike"],
-                           target_date - timedelta(days=1))   # holiday Thursday
-    except Exception as exc:
-        if is_auth_error(exc):
-            raise
-        return {"error": str(exc)[:200]}
+    earliest = target_date - timedelta(days=1)            # holiday Thursday
+    errors: list[str] = []
+    for name, client in src.live():
+        try:
+            if name == "schwab":
+                found = _fetch_put(client, row["underlying"], row["strike"], earliest)
+            else:
+                found = _fetch_put_tasty(src, row["underlying"], row["strike"], earliest)
+            source = name
+            break
+        except Exception as exc:
+            if name == "schwab" and is_auth_error(exc):
+                src.fail(name, "roll targets", exc)
+            elif isinstance(exc, tastytrade_client.TastyAuthError):
+                src.fail(name, "roll targets", exc)
+            errors.append(f"{name}: {str(exc)[:200]}")
+    else:
+        return {"error": "; ".join(errors) or "no quote source available"}
     if not found:
         return {"error": f"no {row['strike']:g}P listed within a week of {target_date}"}
     exp, c = found
@@ -337,6 +478,7 @@ def _roll_target(client, row: dict, weeks: int, friday: date) -> dict:
         return None if x is None else round(x, 2)
 
     return {
+        "source": source,
         "symbol": c.get("symbol"), "expiry": exp.isoformat(),
         "weeks_added": weeks_added,
         "bid": bid, "ask": ask, "mark": mark,
@@ -349,11 +491,12 @@ def _roll_target(client, row: dict, weeks: int, friday: date) -> dict:
     }
 
 
-def add_roll_targets(client, options: list[dict], today: date) -> None:
+def add_roll_targets(src: Sources, options: list[dict], today: date) -> None:
     """Attach "roll_target" to each short put needing a roll, in place.
 
-    One chain call per (underlying, strike, expiry, weeks); accounts holding the
-    same line share the result. Auth errors propagate; others land in the target.
+    One chain lookup per (underlying, strike, expiry, weeks); accounts holding
+    the same line share the result. Schwab is tried first and tastytrade if
+    Schwab fails; when both fail the reasons land in the target's "error".
     """
     friday = _this_friday(today)
     cache: dict = {}
@@ -363,7 +506,7 @@ def add_roll_targets(client, options: list[dict], today: date) -> None:
             continue
         key = (row["underlying"], row["strike"], row["expiry"], weeks)
         if key not in cache:
-            cache[key] = _roll_target(client, row, weeks, friday)
+            cache[key] = _roll_target(src, row, weeks, friday)
         row["roll_target"] = cache[key]
 
 
@@ -394,81 +537,66 @@ def main() -> int:
               "quotes": {}, "missing": [], "options": []}
     if extra:
         result["contracts"] = []
+
+    # Either source may be absent or fail; each failure is noted and the run
+    # carries on with whatever the other one can supply.
+    src = Sources()
     try:
-        client = get_client(interactive=False)
-        try:
-            held, positions = _fetch_positions(client)
-        except Exception as exc:
-            if is_auth_error(exc):
-                raise
-            held, positions = [], []
-            result["positions_error"] = str(exc)[:300]
-            print(f"Positions fetch failed, quotes only: {exc}", file=sys.stderr)
-
-        # tastytrade positions, if configured. Its failures never stop the
-        # Schwab snapshot and never read as a Schwab login problem.
-        if tastytrade_client.TASTY_CREDS_FILE.exists():
-            try:
-                t_held, t_positions = _fetch_tasty_positions(tastytrade_client.get_client())
-                held += t_held
-                positions += t_positions
-                _sort_options(positions)
-            except Exception as exc:
-                result["tastytrade_error"] = str(exc)[:300]
-                print(f"tastytrade positions failed: {exc}", file=sys.stderr)
-
-        # Stocks: explicit tickers, held shares, every option underlying —
-        # upper-cased, de-duplicated, first-seen order.
-        stocks = list(dict.fromkeys(s.upper() for s in
-                                    args.symbols + _read_symbols(args.file) +
-                                    held + [p["underlying"] for p in positions + extra]))
-        contracts = list(dict.fromkeys(p["symbol"] for p in positions + extra))
-        wanted = stocks + contracts
-        if not wanted:
-            print("No tickers given and no positions found.", file=sys.stderr)
-            return 1
-        raw: dict = {}
-        for i in range(0, len(wanted), BATCH):
-            raw.update(quotes(client, wanted[i:i + BATCH]))
+        src.schwab = get_client(interactive=False)
     except Exception as exc:
-        if is_auth_error(exc) or "No Schwab token" in str(exc):
-            print(f"Schwab login expired — from {ROOT} run:\n"
-                  f"  {_python_cmd()} -m core.schwab_client login",
-                  file=sys.stderr)
-            return 2
-        print(f"Quote fetch failed: {exc}", file=sys.stderr)
-        return 1
+        src.fail("schwab", "login", exc)
+    if tastytrade_client.TASTY_CREDS_FILE.exists():
+        try:
+            src.tastytrade = tastytrade_client.get_client()
+        except Exception as exc:
+            src.fail("tastytrade", "login", exc)
+
+    held: list[str] = []
+    positions: list[dict] = []
+    for name, fetch in (("schwab", _fetch_positions),
+                        ("tastytrade", _fetch_tasty_positions)):
+        client = getattr(src, name)
+        if client is None:
+            continue
+        try:
+            h, p = fetch(client)
+            held += h
+            positions += p
+        except Exception as exc:
+            src.fail(name, "positions", exc)
+    _sort_options(positions)
+
+    # Stocks: explicit tickers, held shares, every option underlying —
+    # upper-cased, de-duplicated, first-seen order.
+    stocks = list(dict.fromkeys(s.upper() for s in
+                                args.symbols + _read_symbols(args.file) +
+                                held + [p["underlying"] for p in positions + extra]))
+    contracts = list(dict.fromkeys(p["symbol"] for p in positions + extra))
+    if not stocks + contracts:
+        print("No tickers given and no positions found.", file=sys.stderr)
+        return 2 if src.schwab_login_expired and src.tastytrade is None else 1
+    quoted = fetch_quotes(src, stocks, contracts)
 
     for s in stocks:
-        if s in raw and "quote" in raw[s]:
-            result["quotes"][s] = _slim(raw[s])
+        if s in quoted:
+            result["quotes"][s] = quoted[s]
         else:
             result["missing"].append(s)
 
     today = date.today()
-    for pos in positions:
-        oq = raw.get(pos["symbol"])
-        if not (oq and "quote" in oq) and pos["symbol"] not in result["missing"]:
-            result["missing"].append(pos["symbol"])
-        und_last = result["quotes"].get(pos["underlying"], {}).get("last")
-        result["options"].append(_option_row(pos, oq, und_last, today))
-    for pos in extra:
-        oq = raw.get(pos["symbol"])
-        if not (oq and "quote" in oq) and pos["symbol"] not in result["missing"]:
-            result["missing"].append(pos["symbol"])
-        und_last = result["quotes"].get(pos["underlying"], {}).get("last")
-        result["contracts"].append(_option_row(pos, oq, und_last, today))
+    for key, rows in (("options", positions), ("contracts", extra)):
+        for pos in rows:
+            q = quoted.get(pos["symbol"])
+            if q is None and pos["symbol"] not in result["missing"]:
+                result["missing"].append(pos["symbol"])
+            und_last = result["quotes"].get(pos["underlying"], {}).get("last")
+            result[key].append(_option_row(pos, q, und_last, today))
 
-    if not args.no_targets:
-        try:
-            add_roll_targets(client, result["options"], today)
-        except Exception as exc:
-            if is_auth_error(exc):
-                print(f"Schwab login expired — from {ROOT} run:\n"
-                      f"  {_python_cmd()} -m core.schwab_client login",
-                      file=sys.stderr)
-                return 2
-            raise
+    if not args.no_targets and src.live():
+        add_roll_targets(src, result["options"], today)
+
+    if src.errors:
+        result["source_errors"] = {n: "; ".join(m) for n, m in src.errors.items()}
 
     text = json.dumps(result, indent=1)
     if args.stdout:
@@ -482,9 +610,10 @@ def main() -> int:
               f"{len(result['options'])} short options ({', '.join(accts) or 'none'})"
               + (f", {len(result['contracts'])} extra contracts" if extra else "")
               + (f", MISSING {len(result['missing'])}" if result["missing"] else "")
-              + (", POSITIONS ERROR" if "positions_error" in result else "")
-              + (", TASTYTRADE ERROR" if "tastytrade_error" in result else ""),
+              + "".join(f", {n.upper()} FAILED" for n in src.errors),
               file=sys.stderr)
+    if not quoted:                  # nothing priced from either source
+        return 2 if src.schwab_login_expired else 1
     return 0
 
 

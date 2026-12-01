@@ -124,7 +124,7 @@ class RollTarget(unittest.TestCase):
         # Old 9.80/10.20 mid 10.00 under 10.30 intrinsic: closing costs >= 10.30.
         row = _row(price=39.70, bid=9.80, ask=10.20, mark=10.00)
         c = FakeClient([(FRI + timedelta(weeks=4), 50.0, 10.60, 11.00, 10.80)])
-        t = qs._roll_target(c, row, 4, FRI)
+        t = qs._roll_target(qs.Sources(schwab=c), row, 4, FRI)
         self.assertFalse(t["old_quote_unreliable"])
         self.assertEqual(t["credit_mid"], 0.80)        # what ToS's mid shows
         self.assertEqual(t["credit_est"], 0.30)        # 10.60 bid - 10.30 intrinsic
@@ -135,7 +135,7 @@ class RollTarget(unittest.TestCase):
         # FLY 27 Nov 2026: 19P expiring, 0.00/1.00 placeholder; filled at 0.70.
         row = _row(strike=19.0, price=19.32, bid=0.0, ask=1.0, mark=0.5, underlying="FLY")
         c = FakeClient([(FRI + timedelta(7), 19.0, 0.70, 1.00, 0.85)])
-        t = qs._roll_target(c, row, 1, FRI)
+        t = qs._roll_target(qs.Sources(schwab=c), row, 1, FRI)
         self.assertTrue(t["old_quote_unreliable"])
         self.assertEqual(t["credit_mid"], 0.35)
         self.assertEqual(t["credit_natural"], -0.30)
@@ -145,7 +145,7 @@ class RollTarget(unittest.TestCase):
     def test_sound_otm_quote_uses_old_mid(self):
         row = _row(price=51.0, bid=0.20, ask=0.24, mark=0.22)
         c = FakeClient([(FRI + timedelta(7), 50.0, 0.90, 1.00, 0.95)])
-        self.assertEqual(qs._roll_target(c, row, 1, FRI)["credit_est"], 0.68)
+        self.assertEqual(qs._roll_target(qs.Sources(schwab=c), row, 1, FRI)["credit_est"], 0.68)
 
     def test_wide_spread_marks_old_quote_unreliable(self):
         self.assertTrue(qs._unreliable(0.10, 0.90, 0.50))
@@ -156,7 +156,7 @@ class RollTarget(unittest.TestCase):
     def test_holiday_thursday_counts_as_its_friday(self):
         row = _row(price=_itm(0.25), bid=12, ask=12.4, mark=12.2)
         c = FakeClient([(date(2026, 12, 24), 50.0, 12.5, 12.9, 12.7)])
-        t = qs._roll_target(c, row, 4, FRI)
+        t = qs._roll_target(qs.Sources(schwab=c), row, 4, FRI)
         self.assertEqual(t["expiry"], "2026-12-24")
         self.assertEqual(t["weeks_added"], 4)
         self.assertFalse(t["past_cap"])
@@ -164,7 +164,7 @@ class RollTarget(unittest.TestCase):
     def test_mid_week_old_expiry_counts_whole_weeks(self):
         row = _row(price=_itm(0.12), expiry=WED_NEXT, bid=6, ask=6.2, mark=6.1)
         c = FakeClient([(FRI + timedelta(weeks=2), 50.0, 6.5, 6.7, 6.6)])
-        t = qs._roll_target(c, row, 2, FRI)
+        t = qs._roll_target(qs.Sources(schwab=c), row, 2, FRI)
         self.assertEqual(t["weeks_added"], 1)
         self.assertEqual(t["min_credit"], 0.15)
 
@@ -172,7 +172,7 @@ class RollTarget(unittest.TestCase):
         row = _row(price=_itm(0.12), bid=6, ask=6.2, mark=6.1)
         c = FakeClient([(FRI + timedelta(weeks=2), 55.0, 9, 9.2, 9.1),    # other strike
                         (FRI + timedelta(weeks=3), 50.0, 6.8, 7.0, 6.9)])
-        t = qs._roll_target(c, row, 2, FRI)
+        t = qs._roll_target(qs.Sources(schwab=c), row, 2, FRI)
         self.assertEqual(t["expiry"], (FRI + timedelta(weeks=3)).isoformat())
         self.assertEqual(t["weeks_added"], 3)
         self.assertFalse(t["past_cap"])
@@ -180,7 +180,7 @@ class RollTarget(unittest.TestCase):
     def test_fallback_past_the_cap_is_flagged(self):
         row = _row(price=_itm(0.25), bid=12, ask=12.4, mark=12.2)
         c = FakeClient([(FRI + timedelta(weeks=5), 50.0, 13, 13.4, 13.2)])
-        t = qs._roll_target(c, row, 4, FRI)
+        t = qs._roll_target(qs.Sources(schwab=c), row, 4, FRI)
         self.assertTrue(t["past_cap"])
         self.assertEqual(t["weeks_added"], 5)
 
@@ -188,16 +188,20 @@ class RollTarget(unittest.TestCase):
         # A monthly 3 weeks past the cap is not a roll target.
         row = _row(price=_itm(0.25), bid=12, ask=12.4, mark=12.2)
         c = FakeClient([(date(2027, 1, 15), 50.0, 13, 13.4, 13.2)])
-        self.assertIn("error", qs._roll_target(c, row, 4, FRI))
+        self.assertIn("error", qs._roll_target(qs.Sources(schwab=c), row, 4, FRI))
         _, _, frm, to = c.calls[0]
         self.assertEqual((frm, to), (date(2026, 12, 24), date(2027, 1, 1)))
 
-    def test_chain_failure_is_recorded_auth_failure_raises(self):
+    def test_chain_failure_is_recorded_auth_failure_drops_schwab(self):
         row = _row(price=_itm(0.07), bid=3, ask=3.2, mark=3.1)
-        t = qs._roll_target(FakeClient(error=RuntimeError("503 boom")), row, 1, FRI)
-        self.assertIn("503 boom", t["error"])
-        with self.assertRaises(RuntimeError):
-            qs._roll_target(FakeClient(error=RuntimeError("invalid_grant")), row, 1, FRI)
+        src = qs.Sources(schwab=FakeClient(error=RuntimeError("503 boom")))
+        self.assertIn("503 boom", qs._roll_target(src, row, 1, FRI)["error"])
+        self.assertIsNotNone(src.schwab)                 # one bad call isn't fatal
+        src = qs.Sources(schwab=FakeClient(error=RuntimeError("invalid_grant")))
+        qs._roll_target(src, row, 1, FRI)
+        self.assertIsNone(src.schwab)
+        self.assertTrue(src.schwab_login_expired)
+        self.assertIn("core.schwab_client login", src.errors["schwab"][0])
 
 
 class AddRollTargets(unittest.TestCase):
@@ -207,15 +211,11 @@ class AddRollTargets(unittest.TestCase):
                 for a in ("IRA", "LSO", "Michelle LSO")]
         rows.append(_row(strike=40.0, price=price, account="LSO"))      # OTM, no target
         c = FakeClient([(FRI + timedelta(7), 50.0, 3.6, 3.8, 3.7)])
-        qs.add_roll_targets(c, rows, FRI)
+        qs.add_roll_targets(qs.Sources(schwab=c), rows, FRI)
         self.assertEqual(len(c.calls), 1)
         self.assertEqual(rows[0]["roll_target"], rows[2]["roll_target"])
         self.assertEqual(rows[0]["roll_target"]["credit_est"], 0.2)     # 3.60 - 3.40
         self.assertNotIn("roll_target", rows[3])
-
-
-if __name__ == "__main__":
-    unittest.main()
 
 
 # ── tastytrade positions ───────────────────────────────────────────────────────
@@ -236,12 +236,17 @@ class _HttpResp:
 
 
 class FakeTastySession:
-    """Answers the token, accounts and positions endpoints; records requests."""
+    """Answers the token, accounts, positions, quote and chain endpoints the
+    way tastytrade does (string prices, unknown symbols omitted)."""
 
-    def __init__(self, positions, token_status=200):
+    def __init__(self, positions=None, token_status=200, quotes=None, chains=None,
+                 fail=None):
         self.headers = {}
-        self.positions = positions          # {account number: [items]}
+        self.positions = positions or {}    # {account number: [items]}
         self.token_status = token_status
+        self.quotes = quotes or {}          # {symbol: raw item}
+        self.chains = chains or {}          # {underlying: [chain items]}
+        self.fail = fail                    # exception raised by every GET
         self.posts, self.gets = [], []
 
     def post(self, url, json=None, timeout=None):
@@ -249,12 +254,21 @@ class FakeTastySession:
         return _HttpResp({"access_token": "AT", "expires_in": 900},
                          self.token_status)
 
-    def get(self, url, headers=None, timeout=None):
-        self.gets.append((url, headers))
+    def get(self, url, params=None, headers=None, timeout=None):
+        self.gets.append((url, params))
         assert headers == {"Authorization": "Bearer AT"}
+        if self.fail:
+            raise self.fail
         if url.endswith("/customers/me/accounts"):
             return _HttpResp({"data": {"items": [
                 {"account": {"account-number": n}} for n in self.positions]}})
+        if url.endswith("/market-data/by-type"):
+            assert len(params) <= tt.QUOTE_BATCH
+            return _HttpResp({"data": {"items": [
+                self.quotes[sym] for _, sym in params if sym in self.quotes]}})
+        if url.endswith("/nested"):
+            und = url.rsplit("/", 2)[-2]
+            return _HttpResp({"data": {"items": self.chains.get(und, [])}})
         num = url.rsplit("/", 2)[-2]
         return _HttpResp({"data": {"items": self.positions[num]}})
 
@@ -305,3 +319,123 @@ class TastyPositions(unittest.TestCase):
             p.write_text("client_id=X\nclient_secret=\nrefresh_token=R\n")
             with self.assertRaisesRegex(ValueError, "client_secret"):
                 tt.load_credentials(p)
+
+
+# ── Either source can carry the run ────────────────────────────────────────────
+
+def _tq(sym, bid, ask, mark, last=None, prev=None):
+    """A tastytrade quote item, prices as strings the way the API sends them."""
+    it = {"symbol": sym, "bid": str(bid), "ask": str(ask), "mark": str(mark)}
+    if last is not None:
+        it.update({"last": str(last), "last-mkt": str(last), "prev-close": str(prev),
+                   "year-high-price": "80.0", "year-low-price": "20.0",
+                   "volume": "1234.5", "updated-at": "2026-11-27T21:00:00Z"})
+    return it
+
+
+class FakeSchwab(FakeClient):
+    """FakeClient plus get_quotes over a fixed {symbol: Schwab quote} map."""
+
+    def __init__(self, quotes=None, quote_error=None, **kw):
+        super().__init__(**kw)
+        self.quote_map = quotes or {}
+        self.quote_error = quote_error
+
+    def get_quotes(self, symbols, fields=None):
+        if self.quote_error:
+            raise self.quote_error
+        return _Resp({s: {"quote": self.quote_map[s]} for s in symbols
+                      if s in self.quote_map})
+
+
+PUT = "X     261204P00050000"
+
+
+class FetchQuotes(unittest.TestCase):
+    def test_tastytrade_fills_what_schwab_missed(self):
+        schwab = FakeSchwab({"X": {"lastPrice": 47.0, "mark": 47.0}})
+        sess = FakeTastySession(quotes={PUT: _tq(PUT, 3.1, 3.3, 3.2),
+                                        "X": _tq("X", 1, 1, 1)})
+        src = qs.Sources(schwab, tt.TastyClient(CREDS, sess))
+        out = qs.fetch_quotes(src, ["X"], [PUT])
+        self.assertEqual(out["X"]["source"], "schwab")
+        self.assertEqual((out[PUT]["source"], out[PUT]["bid"]), ("tastytrade", 3.1))
+        self.assertEqual(sess.gets[-1][1], [("equity-option", PUT)])   # only the gap
+        self.assertEqual(src.errors, {})
+
+    def test_schwab_login_expired_tastytrade_quotes_everything(self):
+        schwab = FakeSchwab(quote_error=RuntimeError("invalid_grant"))
+        sess = FakeTastySession(quotes={"X": _tq("X", 46.9, 47.1, 47, 47, 50)})
+        src = qs.Sources(schwab, tt.TastyClient(CREDS, sess))
+        out = qs.fetch_quotes(src, ["X", "NOPE"], [])
+        self.assertEqual(out["X"]["last"], 47.0)
+        self.assertEqual(out["X"]["change_pct"], -6.0)
+        self.assertEqual(out["X"]["volume"], 1234)
+        self.assertNotIn("NOPE", out)
+        self.assertIsNone(src.schwab)
+        self.assertIn("login expired", src.errors["schwab"][0])
+
+    def test_tastytrade_down_schwab_still_quotes(self):
+        schwab = FakeSchwab({"X": {"lastPrice": 47.0}})
+        sess = FakeTastySession(fail=RuntimeError("HTTP 502"))
+        src = qs.Sources(schwab, tt.TastyClient(CREDS, sess))
+        out = qs.fetch_quotes(src, ["X", "Y"], [])
+        self.assertEqual(list(out), ["X"])
+        self.assertIn("HTTP 502", src.errors["tastytrade"][0])
+        self.assertIsNotNone(src.tastytrade)             # not an auth failure
+
+    def test_refused_tastytrade_grant_drops_the_source(self):
+        sess = FakeTastySession(token_status=401)
+        src = qs.Sources(None, tt.TastyClient(CREDS, sess))
+        self.assertEqual(qs.fetch_quotes(src, ["X"], []), {})
+        self.assertIsNone(src.tastytrade)
+        self.assertIn("personal grant", src.errors["tastytrade"][0])
+
+
+def _chain(*expiries):
+    """tastytrade nested chain: {expiry: [strikes]} → one Standard item."""
+    return [{"option-chain-type": "Standard", "expirations": [
+        {"expiration-date": e.isoformat(), "strikes": [
+            {"strike-price": f"{k:.1f}",
+             "put": f"X     {e:%y%m%d}P{round(k * 1000):08d}"} for k in ks]}
+        for e, ks in expiries]}]
+
+
+class RollTargetFallback(unittest.TestCase):
+    ROW = _row(price=_itm(0.07), bid=3.3, ask=3.5, mark=3.4)
+    NEXT = FRI + timedelta(7)
+    NEXT_PUT = f"X     {NEXT:%y%m%d}P00050000"
+
+    def _tasty(self):
+        return tt.TastyClient(CREDS, FakeTastySession(
+            chains={"X": _chain((FRI, [50.0]), (self.NEXT, [45.0, 50.0]),
+                                (FRI + timedelta(14), [50.0]))},
+            quotes={self.NEXT_PUT: _tq(self.NEXT_PUT, 3.6, 3.8, 3.7)}))
+
+    def test_tastytrade_chain_when_schwab_is_out(self):
+        t = qs._roll_target(qs.Sources(None, self._tasty()), self.ROW, 1, FRI)
+        self.assertEqual(t["source"], "tastytrade")
+        self.assertEqual((t["symbol"], t["expiry"]), (self.NEXT_PUT, self.NEXT.isoformat()))
+        self.assertEqual(t["credit_est"], 0.2)                 # 3.60 - 3.40
+
+    def test_schwab_chain_error_falls_back_to_tastytrade(self):
+        src = qs.Sources(FakeClient(error=RuntimeError("503 boom")), self._tasty())
+        t = qs._roll_target(src, self.ROW, 1, FRI)
+        self.assertEqual(t["source"], "tastytrade")
+        self.assertIsNotNone(src.schwab)
+
+    def test_schwab_answers_first(self):
+        c = FakeClient([(self.NEXT, 50.0, 3.6, 3.8, 3.7)])
+        t = qs._roll_target(qs.Sources(c, self._tasty()), self.ROW, 1, FRI)
+        self.assertEqual(t["source"], "schwab")
+
+    def test_both_failing_reports_both(self):
+        tasty = tt.TastyClient(CREDS, FakeTastySession(fail=RuntimeError("HTTP 502")))
+        src = qs.Sources(FakeClient(error=RuntimeError("503 boom")), tasty)
+        err = qs._roll_target(src, self.ROW, 1, FRI)["error"]
+        self.assertIn("schwab: 503 boom", err)
+        self.assertIn("tastytrade: HTTP 502", err)
+
+
+if __name__ == "__main__":
+    unittest.main()
