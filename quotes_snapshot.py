@@ -36,7 +36,8 @@ form UNDERLYING:YYMMDD[P|C]STRIKE (e.g. KTOS:261211C33, MU:261231P955) — the
 same fields as "options" with account "quote" and qty 0 — for pricing call
 roll-ups or any line the automatic roll targets don't cover.
 
-tastytrade accounts read "TT ...NNN" unless named in TASTY_ACCOUNT_NAMES.
+tastytrade accounts read "TT <nickname>" from the nickname set on tastytrade
+("TT ...NNN" without one); closed accounts are skipped.
 
 Short PUTS that need a roll also get a "roll_target" (skip with --no-targets):
 a put >= 5% ITM, or one expiring this week that is ITM or within 3% OTM, is
@@ -84,9 +85,10 @@ BATCH = 250                         # same batch size the price screen uses
 # Account names by the last 3 digits of the account number, as schwab.com
 # shows them ("...576"). Unlisted accounts are reported as "...NNN".
 ACCOUNT_NAMES = {"576": "IRA", "060": "LSO", "463": "Michelle LSO", "891": "Stocks"}
-# tastytrade accounts, same scheme. Unlisted ones are reported as "TT ...NNN".
-TASTY_ACCOUNT_NAMES: dict[str, str] = {}
-ACCOUNT_ORDER = list(ACCOUNT_NAMES.values()) + list(TASTY_ACCOUNT_NAMES.values())
+# tastytrade accounts are labelled "TT <nickname>" from the nickname set on
+# tastytrade ("TT ...NNN" without one) — the prefix keeps a tastytrade "LSO"
+# apart from the Schwab one. They sort after the Schwab accounts.
+ACCOUNT_ORDER = list(ACCOUNT_NAMES.values())
 
 
 def _read_symbols(paths: list[str]) -> list[str]:
@@ -307,8 +309,9 @@ def _fetch_tasty_positions(tc) -> tuple[list[str], list[dict]]:
     and crypto are skipped — Schwab can't quote them."""
     stocks: list[str] = []
     options: list[dict] = []
-    for num in tc.account_numbers():
-        name = TASTY_ACCOUNT_NAMES.get(num[-3:], f"TT ...{num[-3:]}")
+    for acct in tc.accounts():
+        num = acct["number"]
+        name = f"TT {acct['nickname'] or '...' + num[-3:]}"
         for p in tc.positions(num):
             kind = p.get("instrument-type")
             qty = abs(float(p.get("quantity") or 0))

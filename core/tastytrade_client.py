@@ -25,7 +25,7 @@ Credentials live in ``TASTY_CREDS_FILE`` (gitignored), as key=value lines:
     refresh_token=YOUR_REFRESH_TOKEN
     sandbox=false                     # optional; true → the cert environment
 
-Smoke test (prints account endings and position counts, nothing else):
+Smoke test (prints account endings, nicknames and position counts, nothing else):
 
     gui-env/bin/python -m core.tastytrade_client
 """
@@ -102,10 +102,17 @@ class TastyClient:
         resp.raise_for_status()
         return resp.json()
 
-    def account_numbers(self) -> list[str]:
-        items = self._get("/customers/me/accounts").get("data", {}).get("items", [])
-        return [str(it["account"]["account-number"]) for it in items
-                if it.get("account", {}).get("account-number")]
+    def accounts(self) -> list[dict]:
+        """Open accounts as {"number", "nickname"}. Closed ones are skipped —
+        tastytrade keeps listing an account after it's closed. The nickname is
+        what you set on tastytrade ("" if none)."""
+        out = []
+        for it in self._get("/customers/me/accounts").get("data", {}).get("items", []):
+            a = it.get("account", {})
+            if a.get("account-number") and not a.get("is-closed"):
+                out.append({"number": str(a["account-number"]),
+                            "nickname": (a.get("nickname") or "").strip()})
+        return out
 
     def positions(self, account_number: str) -> list[dict]:
         return self._get(f"/accounts/{account_number}/positions"
@@ -153,7 +160,8 @@ if __name__ == "__main__":
         client = get_client()
     except (FileNotFoundError, ValueError) as exc:
         sys.exit(str(exc))
-    for num in client.account_numbers():
-        items = client.positions(num)
-        print(f"...{num[-3:]}: {len(items)} position(s)")
+    for acct in client.accounts():
+        items = client.positions(acct["number"])
+        print(f"...{acct['number'][-3:]} {acct['nickname'] or '(no nickname)'}: "
+              f"{len(items)} position(s)")
     print("tastytrade login OK.")
