@@ -5,7 +5,8 @@ and the morning brief.
 Two sources, Schwab and tastytrade, either of which can fail without stopping
 the run. Schwab uses the same cached token as the screener
 (``core.schwab_client``) and never prompts for login; tastytrade is used when
-tastytrade_creds.txt exists (``core.tastytrade_client``). Open positions come
+tastytrade_creds.txt exists (``core.tastytrade_client``); the code that picks
+between them lives in ``core.brokers``. Open positions come
 from every account both can see, so there is no position list to maintain:
 
     <venv python> quotes_snapshot.py                      # → quotes_snapshot.json
@@ -24,6 +25,9 @@ underlying. "options" holds each SHORT option (long options such as LEAPs are
 skipped) with intrinsic and time value:
 put intrinsic = max(0, strike - underlying last), call = max(0, last - strike),
 time_value = mark - intrinsic (not clamped; can dip below 0 on deep ITM lines).
+--source schwab or --source tastytrade uses that broker alone — its
+positions, quotes and chains, never the other's — to show what you'd have
+without the other one; "source_mode" in the output records which ran.
 Every quote, option row and roll target carries "source": "schwab" or
 "tastytrade". Schwab is asked first; tastytrade quotes whatever Schwab didn't
 return — everything, if Schwab is down — and supplies roll-target chains when
@@ -77,19 +81,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))       # main() also chdirs here; importing doesn't
 
-from core.schwab_client import get_client, is_auth_error, quotes  # noqa: E402
-from core import tastytrade_client  # noqa: E402
-
-BATCH = 250                         # same batch size the price screen uses
-
-# Account names by the last 3 digits of the account number, as schwab.com
-# shows them ("...576"). Unlisted accounts are reported as "...NNN".
-ACCOUNT_NAMES = {"576": "IRA", "060": "LSO", "463": "Michelle LSO", "891": "Stocks"}
-# tastytrade accounts are labelled "TT <nickname>" from the nickname set on
-# tastytrade ("TT ...NNN" without one) — the prefix keeps a tastytrade "LSO"
-# apart from the Schwab one. They sort after the Schwab accounts.
-ACCOUNT_ORDER = list(ACCOUNT_NAMES.values())
-
+from core.brokers import (  # noqa: E402
+    SOURCE_MODES, BrokerError, Sources, fetch_positions, fetch_quotes, find_put,
+    open_sources, parse_occ)
 
 def _read_symbols(paths: list[str]) -> list[str]:
     out: list[str] = []
@@ -98,154 +92,6 @@ def _read_symbols(paths: list[str]) -> list[str]:
             out.extend(line.split("#", 1)[0].replace(",", " ").split())
     return out
 
-
-def _ms_to_iso(ms) -> str | None:
-    if not ms:
-        return None
-    return datetime.fromtimestamp(ms / 1000, tz=timezone.utc).isoformat()
-
-
-def _python_cmd() -> str:
-    """This interpreter as a command that pastes cleanly into the user's shell.
-
-    Relative to the repo root when the venv lives inside it (venv\\Scripts\\
-    python.exe on Windows, gui-env/bin/python on Linux). A path with spaces is
-    quoted, and on Windows prefixed with PowerShell's '&' call operator —
-    without it PowerShell parses a quoted path as a string, not a command.
-    """
-    exe = Path(sys.executable)
-    try:
-        cmd = str(exe.relative_to(ROOT))
-    except ValueError:
-        cmd = str(exe)
-    if " " in cmd:
-        cmd = f'& "{cmd}"' if os.name == "nt" else f'"{cmd}"'
-    return cmd
-
-
-def _slim_schwab(entry: dict) -> dict:
-    """Keep the fields a roll check / brief actually uses."""
-    q = entry.get("quote", {})
-    return {
-        "source":        "schwab",
-        "last":          q.get("lastPrice"),               # incl. extended hours
-        "regular_last":  q.get("regularMarketLastPrice"),  # regular session only
-        "bid":           q.get("bidPrice"),
-        "ask":           q.get("askPrice"),
-        "mark":          q.get("mark"),
-        "prev_close":    q.get("closePrice"),
-        "change_pct":    q.get("netPercentChange"),
-        "high_52w":      q.get("52WeekHigh"),
-        "low_52w":       q.get("52WeekLow"),
-        "volume":        q.get("totalVolume"),
-        "quote_time":    _ms_to_iso(q.get("quoteTime")),
-    }
-
-
-def _num(x):
-    try:
-        return None if x in (None, "") else float(x)
-    except (TypeError, ValueError):
-        return None
-
-
-def _slim_tasty(it: dict) -> dict:
-    """A tastytrade /market-data/by-type item in _slim_schwab's shape.
-    Its prices arrive as strings; change_pct is computed, as Schwab's is,
-    from last against the previous close."""
-    last, prev, vol = _num(it.get("last")), _num(it.get("prev-close")), _num(it.get("volume"))
-    return {
-        "source":        "tastytrade",
-        "last":          last,                       # incl. extended hours
-        "regular_last":  _num(it.get("last-mkt")),   # regular session only
-        "bid":           _num(it.get("bid")),
-        "ask":           _num(it.get("ask")),
-        "mark":          _num(it.get("mark")),
-        "prev_close":    prev,
-        "change_pct":    round((last - prev) / prev * 100, 4) if last is not None and prev else None,
-        "high_52w":      _num(it.get("year-high-price")),
-        "low_52w":       _num(it.get("year-low-price")),
-        "volume":        int(vol) if vol is not None else None,
-        "quote_time":    it.get("updated-at"),
-    }
-
-
-# ── Data sources ───────────────────────────────────────────────────────────────
-
-class Sources:
-    """The two brokers, either of which may be missing or fail mid-run.
-
-    ``schwab`` / ``tastytrade`` hold a client, or None once that source is
-    unusable. ``fail()`` records why under ``errors[name]`` (written to the
-    output as "source_errors") and drops the client only on an auth failure —
-    a 503 on one chain call shouldn't stop the next one from trying.
-    """
-
-    NAMES = ("schwab", "tastytrade")
-
-    def __init__(self, schwab=None, tastytrade=None):
-        self.schwab, self.tastytrade = schwab, tastytrade
-        self.errors: dict[str, list[str]] = {}
-        self.schwab_login_expired = False
-        self._chains: dict = {}             # tastytrade nested chains per underlying
-
-    def live(self):
-        return [(n, getattr(self, n)) for n in self.NAMES if getattr(self, n) is not None]
-
-    def fail(self, name: str, stage: str, exc: Exception) -> None:
-        if name == "schwab":
-            auth = is_auth_error(exc) or "No Schwab token" in str(exc)
-        else:
-            auth = isinstance(exc, tastytrade_client.TastyAuthError)
-        if auth and name == "schwab":
-            self.schwab_login_expired = True
-            msg = (f"login expired — from {ROOT} run: "
-                   f"{_python_cmd()} -m core.schwab_client login")
-        elif auth:
-            msg = str(exc)                  # already says to make a new grant
-        else:
-            msg = f"{stage}: {str(exc)[:200]}"
-        if stage == "login":
-            auth = True                     # no client to keep
-        msgs = self.errors.setdefault(name, [])
-        if msg not in msgs:
-            msgs.append(msg)
-            print(f"{name} failed — {msg}", file=sys.stderr)
-        if auth:
-            setattr(self, name, None)
-
-    def tasty_chain(self, underlying: str) -> list[dict]:
-        if underlying not in self._chains:
-            self._chains[underlying] = self.tastytrade.option_chain(underlying)
-        return self._chains[underlying]
-
-
-def fetch_quotes(src: Sources, stocks: list[str], contracts: list[str]) -> dict:
-    """{symbol: slim quote} from Schwab first, then tastytrade for whatever
-    Schwab didn't return — all of it, when Schwab is down."""
-    out: dict = {}
-    if src.schwab is not None:
-        wanted = stocks + contracts
-        try:
-            for i in range(0, len(wanted), BATCH):
-                raw = quotes(src.schwab, wanted[i:i + BATCH])
-                out.update({s: _slim_schwab(e) for s, e in raw.items()
-                            if s in wanted and "quote" in e})
-        except Exception as exc:
-            src.fail("schwab", "quotes", exc)
-    rest_s = [s for s in stocks if s not in out]
-    rest_c = [c for c in contracts if c not in out]
-    if (rest_s or rest_c) and src.tastytrade is not None:
-        try:
-            raw = src.tastytrade.quotes(equities=rest_s, options=rest_c)
-            out.update({s: _slim_tasty(it) for s, it in raw.items()
-                        if s in rest_s or s in rest_c})
-        except Exception as exc:
-            src.fail("tastytrade", "quotes", exc)
-    return out
-
-
-# ── Positions (Accounts API) ───────────────────────────────────────────────────
 
 def _compact_to_occ(spec: str) -> str:
     """'KTOS:261211C33' → 'KTOS  261211C00033000' (Schwab's OCC option symbol)."""
@@ -259,79 +105,6 @@ def _compact_to_occ(spec: str) -> str:
         raise SystemExit(f"Bad contract '{spec}': use UNDERLYING:YYMMDD[P|C]STRIKE, "
                          "e.g. KTOS:261211C33")
     return f"{und.upper():<6}{yymmdd}{cp}{round(strike * 1000):08d}"
-
-
-def _parse_occ(sym: str) -> tuple[str, date, str, float]:
-    """'ASTS  261120P00027000' → ('ASTS', 2026-11-20, 'P', 27.0)."""
-    return (sym[:6].strip(),
-            datetime.strptime(sym[6:12], "%y%m%d").date(),
-            sym[12],
-            int(sym[13:]) / 1000)
-
-
-def _fetch_positions(client) -> tuple[list[str], list[dict]]:
-    """Held stock tickers and short option positions across every account."""
-    resp = client.get_accounts(fields=[client.Account.Fields.POSITIONS])
-    resp.raise_for_status()
-    stocks: list[str] = []
-    options: list[dict] = []
-    for acct in resp.json():
-        sa = acct.get("securitiesAccount", {})
-        num = str(sa.get("accountNumber", ""))
-        name = ACCOUNT_NAMES.get(num[-3:], f"...{num[-3:]}")
-        for p in sa.get("positions", []):
-            inst = p.get("instrument", {})
-            kind = inst.get("assetType")
-            if kind in ("EQUITY", "COLLECTIVE_INVESTMENT") and p.get("longQuantity", 0) > 0:
-                stocks.append(inst["symbol"])
-            elif kind == "OPTION" and p.get("shortQuantity", 0) > 0:
-                sym = inst["symbol"]
-                und, expiry, cp, strike = _parse_occ(sym)
-                options.append({
-                    "account": name, "symbol": sym,
-                    "underlying": inst.get("underlyingSymbol") or und,
-                    "type": cp, "strike": strike, "expiry": expiry,
-                    "qty": -int(p["shortQuantity"]),
-                })
-    _sort_options(options)
-    return stocks, options
-
-
-def _sort_options(options: list[dict]) -> None:
-    rank = {n: i for i, n in enumerate(ACCOUNT_ORDER)}
-    options.sort(key=lambda o: (rank.get(o["account"], 99), o["account"],
-                                o["expiry"], o["underlying"], o["strike"]))
-
-
-def _fetch_tasty_positions(tc) -> tuple[list[str], list[dict]]:
-    """Held stock tickers and short equity-option positions in every tastytrade
-    account, in the same shape as _fetch_positions. Futures, futures options
-    and crypto are skipped — Schwab can't quote them."""
-    stocks: list[str] = []
-    options: list[dict] = []
-    for acct in tc.accounts():
-        num = acct["number"]
-        name = f"TT {acct['nickname'] or '...' + num[-3:]}"
-        for p in tc.positions(num):
-            kind = p.get("instrument-type")
-            qty = abs(float(p.get("quantity") or 0))
-            direction = p.get("quantity-direction")
-            if not qty:
-                continue
-            if kind == "Equity" and direction == "Long":
-                stocks.append(p["symbol"])
-            elif kind == "Equity Option" and direction == "Short":
-                sym = tastytrade_client.occ_symbol(p.get("symbol", ""))
-                if sym is None:
-                    continue
-                und, expiry, cp, strike = _parse_occ(sym)
-                options.append({
-                    "account": name, "symbol": sym,
-                    "underlying": p.get("underlying-symbol") or und,
-                    "type": cp, "strike": strike, "expiry": expiry,
-                    "qty": -int(qty),
-                })
-    return stocks, options
 
 
 def _option_row(pos: dict, q: dict | None, und_last, today: date) -> dict:
@@ -402,67 +175,13 @@ def _unreliable(bid, ask, mark) -> bool:
     return (ask - bid) > 0.5 * mark
 
 
-def _fetch_put(client, underlying: str, strike: float, earliest: date):
-    """Earliest listed put at this strike expiring on/after `earliest` (≤ 1 wk later)."""
-    resp = client.get_option_chain(
-        underlying,
-        contract_type=client.Options.ContractType.PUT,
-        strike=strike,
-        from_date=earliest,
-        to_date=earliest + timedelta(days=8))     # band Thursday → next Friday
-    resp.raise_for_status()
-    best = None
-    for key, strikes in resp.json().get("putExpDateMap", {}).items():
-        exp = date.fromisoformat(key.split(":")[0])
-        for k, contracts in strikes.items():
-            if abs(float(k) - strike) < 1e-6 and contracts and exp >= earliest:
-                if best is None or exp < best[0]:
-                    best = (exp, contracts[0])
-    return best
-
-
-def _fetch_put_tasty(src: Sources, underlying: str, strike: float, earliest: date):
-    """_fetch_put from tastytrade: the chain listing picks the contract, then
-    one quote call prices it. Same window: on/after `earliest`, ≤ 8 days later."""
-    best = None
-    for item in src.tasty_chain(underlying):
-        if item.get("option-chain-type", "Standard") != "Standard":
-            continue                        # adjusted chains after corporate actions
-        for e in item.get("expirations", []):
-            exp = date.fromisoformat(e["expiration-date"])
-            if not earliest <= exp <= earliest + timedelta(days=8):
-                continue
-            for k in e.get("strikes", []):
-                if k.get("put") and abs(float(k["strike-price"]) - strike) < 1e-6:
-                    if best is None or exp < best[0]:
-                        best = (exp, k["put"])
-    if best is None:
-        return None
-    exp, sym = best
-    q = _slim_tasty(src.tastytrade.quotes(options=[sym]).get(sym, {}))
-    return exp, {"symbol": sym, "bid": q["bid"], "ask": q["ask"], "mark": q["mark"]}
-
-
 def _roll_target(src: Sources, row: dict, weeks: int, friday: date) -> dict:
     target_date = friday + timedelta(weeks=weeks)
     earliest = target_date - timedelta(days=1)            # holiday Thursday
-    errors: list[str] = []
-    for name, client in src.live():
-        try:
-            if name == "schwab":
-                found = _fetch_put(client, row["underlying"], row["strike"], earliest)
-            else:
-                found = _fetch_put_tasty(src, row["underlying"], row["strike"], earliest)
-            source = name
-            break
-        except Exception as exc:
-            if name == "schwab" and is_auth_error(exc):
-                src.fail(name, "roll targets", exc)
-            elif isinstance(exc, tastytrade_client.TastyAuthError):
-                src.fail(name, "roll targets", exc)
-            errors.append(f"{name}: {str(exc)[:200]}")
-    else:
-        return {"error": "; ".join(errors) or "no quote source available"}
+    try:
+        source, found = find_put(src, row["underlying"], row["strike"], earliest)
+    except BrokerError as exc:
+        return {"error": str(exc)}
     if not found:
         return {"error": f"no {row['strike']:g}P listed within a week of {target_date}"}
     exp, c = found
@@ -525,6 +244,10 @@ def main() -> int:
     ap.add_argument("-c", "--contract", action="extend", nargs="+", default=[],
                     metavar="UND:YYMMDDCSTRIKE",
                     help="extra option contracts to quote, e.g. KTOS:261211C33")
+    ap.add_argument("--source", choices=SOURCE_MODES, default="auto",
+                    help="auto (default): Schwab, with tastytrade filling gaps; "
+                         "schwab / tastytrade: that broker only — positions, "
+                         "quotes and chains — to see what the other one covers")
     ap.add_argument("--no-targets", action="store_true",
                     help="skip roll-target quotes for short puts")
     args = ap.parse_args()
@@ -532,7 +255,7 @@ def main() -> int:
     extra = []                      # -c contracts, as position-shaped dicts
     for spec in dict.fromkeys(args.contract):
         sym = _compact_to_occ(spec)
-        und, expiry, cp, strike = _parse_occ(sym)
+        und, expiry, cp, strike = parse_occ(sym)
         extra.append({"account": "quote", "symbol": sym, "underlying": und,
                       "type": cp, "strike": strike, "expiry": expiry, "qty": 0})
 
@@ -541,33 +264,14 @@ def main() -> int:
     if extra:
         result["contracts"] = []
 
-    # Either source may be absent or fail; each failure is noted and the run
-    # carries on with whatever the other one can supply.
-    src = Sources()
-    try:
-        src.schwab = get_client(interactive=False)
-    except Exception as exc:
-        src.fail("schwab", "login", exc)
-    if tastytrade_client.TASTY_CREDS_FILE.exists():
-        try:
-            src.tastytrade = tastytrade_client.get_client()
-        except Exception as exc:
-            src.fail("tastytrade", "login", exc)
+    src = open_sources(args.source)
+    result["source_mode"] = args.source
+    if not src.live() and not src.errors:
+        print("No tastytrade_creds.txt — --source tastytrade needs it "
+              "(see tastytrade_creds.txt.example).", file=sys.stderr)
+        return 1
 
-    held: list[str] = []
-    positions: list[dict] = []
-    for name, fetch in (("schwab", _fetch_positions),
-                        ("tastytrade", _fetch_tasty_positions)):
-        client = getattr(src, name)
-        if client is None:
-            continue
-        try:
-            h, p = fetch(client)
-            held += h
-            positions += p
-        except Exception as exc:
-            src.fail(name, "positions", exc)
-    _sort_options(positions)
+    held, positions = fetch_positions(src)
 
     # Stocks: explicit tickers, held shares, every option underlying —
     # upper-cased, de-duplicated, first-seen order.
