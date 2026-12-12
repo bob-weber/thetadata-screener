@@ -65,9 +65,10 @@ class FakeTastySession:
     way tastytrade does (string prices, unknown symbols omitted)."""
 
     def __init__(self, positions=None, token_status=200, quotes=None, chains=None,
-                 fail=None, accounts=None, instruments=None):
+                 fail=None, accounts=None, instruments=None, transactions=None):
         self.headers = {}
         self.positions = positions or {}    # {account number: [items]}
+        self.transactions = transactions or {}  # {account number: [items]}
         self.accounts = accounts            # raw account dicts; default from positions
         self.token_status = token_status
         self.quotes = quotes or {}          # {symbol: raw item}
@@ -102,8 +103,19 @@ class FakeTastySession:
         if url.endswith("/nested"):
             und = url.rsplit("/", 2)[-2]
             return _HttpResp({"data": {"items": self.chains.get(und, [])}})
-        num = url.rsplit("/", 2)[-2]
-        return _HttpResp({"data": {"items": self.positions[num]}})
+        if url.endswith("/transactions"):
+            num = url.rsplit("/", 2)[-2]
+            items = self.transactions.get(num, [])
+            return _HttpResp({
+                "data": {"items": items},
+                "pagination": {"per-page": 250, "page-offset": 0,
+                               "total-pages": 1, "total-items": len(items),
+                               "current-item-count": len(items)},
+            })
+        if url.endswith("/positions"):
+            num = url.rsplit("/", 2)[-2]
+            return _HttpResp({"data": {"items": self.positions.get(num, [])}})
+        raise AssertionError(f"unexpected GET {url}")
 
 
 CREDS = {"client_secret": "S", "refresh_token": "R"}

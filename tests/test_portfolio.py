@@ -589,5 +589,249 @@ class ShareBookTests(unittest.TestCase):
         self.assertEqual(b.sell("A", 10, 500), (500, 0.0))
 
 
+# tastytrade API transaction shapes (dasherized keys), matching a real sync.
+_TT_TXNS = [
+    {
+        "id": 1,
+        "transaction-type": "Trade",
+        "transaction-sub-type": "Sell to Open",
+        "action": "Sell to Open",
+        "symbol": "MRVL  261211P00130000",
+        "instrument-type": "Equity Option",
+        "description": "Sold 1 MRVL 12/11/26 Put 130.00 @ 1.41",
+        "value": "141.0",
+        "value-effect": "Credit",
+        "quantity": "1.0",
+        "commission": "1.0",
+        "clearing-fees": "0.1",
+        "regulatory-fees": "0.03",
+        "underlying-symbol": "MRVL",
+        "expiration-date": "2026-12-11",
+        "strike-price": "130",
+        "call-or-put": "PUT",
+        "transaction-date": "2026-12-07",
+        "executed-at": "2026-12-07T15:39:54.916Z",
+    },
+    {
+        "id": 2,
+        "transaction-type": "Money Movement",
+        "transaction-sub-type": "Deposit",
+        "description": "ACH DEPOSIT",
+        "value": "5000.0",
+        "value-effect": "Credit",
+        "quantity": "0",
+        "transaction-date": "2026-12-07",
+        "executed-at": "2026-12-07T22:00:00.000Z",
+    },
+    {
+        "id": 3,
+        "transaction-type": "Receive Deliver",
+        "transaction-sub-type": "Expiration",
+        "action": "Buy to Close",
+        "symbol": "MRVL  261211P00130000",
+        "instrument-type": "Equity Option",
+        "description": "Removal of 1.0 MRVL 12/11/26 Put 130.00 due to expiration.",
+        "value": "0.0",
+        "value-effect": "None",
+        "quantity": "1.0",
+        "underlying-symbol": "MRVL",
+        "transaction-date": "2026-12-11",
+        "executed-at": "2026-12-11T21:15:00.000Z",
+    },
+]
+
+
+class TastyImport(_InTempDir):
+    def test_events_from_put_cycle(self):
+        from gui.tasty_import import events_from_transactions, gains_from_transactions
+        events, outcomes = events_from_transactions(_TT_TXNS)
+        self.assertEqual(len(events), 1)
+        e = events[0]
+        self.assertEqual(
+            (e["sym"], e["action"], e["otype"], e["strike"], e["exp"], e["qty"]),
+            ("MRVL", "SOLD", "PUT", "130", "12/11/2026", 1))
+        self.assertAlmostEqual(e["amount"], 141.0)
+        self.assertAlmostEqual(e["fees"], 1.13)
+        self.assertEqual(outcomes[("MRVL", "12/11/2026", "130", "PUT")], "Expired")
+
+        gains = gains_from_transactions(_TT_TXNS)
+        self.assertEqual(len(gains["deposits"]), 1)
+        self.assertAlmostEqual(gains["deposits"][0]["amount"], 5000.0)
+        self.assertEqual(len(gains["opt_trades"]), 1)
+
+    def test_weekly_ror_reads_tastytrade_descriptions(self):
+        # Weekly RoR used to return None because it only parsed TOS descriptions.
+        leg = g._parse_opt_leg("Sold 1 MRVL 12/11/26 Put 130.00 @ 1.41")
+        self.assertIsNotNone(leg)
+        self.assertEqual(
+            (leg["action"], leg["symbol"], leg["strike"], leg["type"], leg["qty"]),
+            ("SOLD", "MRVL", 130.0, "PUT", 1))
+        self.assertEqual(leg["exp"], date(2026, 12, 11))
+
+        gains = {
+            "deposits": [{"date": "2026-12-07", "amount": 5000.0, "ref": ""}],
+            "balances": [], "stk_trades": [], "opening": None,
+            "opt_trades": [{
+                "date": "2026-12-07", "amount": 141.0, "fees": 1.13,
+                "desc": "Sold 1 MRVL 12/11/26 Put 130.00 @ 1.41",
+            }],
+        }
+        wk = g._weekly_allocated_ror(gains, None, None, None)
+        self.assertIsNotNone(wk)
+        self.assertTrue(wk["weeks"])
+        self.assertAlmostEqual(sum(wk["realized"]), 141.0, places=2)
+
+    def test_sync_merges_into_tt_account(self):
+        from gui.tasty_import import (account_label, events_from_transactions,
+                                      gains_from_transactions)
+        from core.tastytrade_client import TastyClient
+        from tests.fakes import FakeTastySession, CREDS
+
+        p.PortfolioTab._refresh_market_prices = lambda self: None
+        tab = p.PortfolioTab()
+        events, outcomes = events_from_transactions(_TT_TXNS)
+        label = account_label("5WJ53303", "LSO")
+        note = tab.import_tasty_bundle({
+            "label": label, "number": "5WJ53303", "nickname": "LSO",
+            "events": events, "outcomes": outcomes,
+            "gains": gains_from_transactions(_TT_TXNS),
+            "holdings": {"asof": "12/12/2026", "equities": {}},
+            "tx_count": len(_TT_TXNS),
+        })
+        self.assertIn("1 new event", note)
+        self.assertEqual(tab._account, "TT LSO")
+        rows = p._reconstruct_wheels(tab._events, tab._outcomes, tab._holdings)
+        put = next(r for r in rows if r["symbol"] == "MRVL")
+        self.assertEqual(put["status"], "Expired")
+
+        # Re-sync is a no-op for events already stored.
+        note2 = tab.import_tasty_bundle({
+            "label": label, "number": "5WJ53303", "nickname": "LSO",
+            "events": events, "outcomes": outcomes,
+            "gains": gains_from_transactions(_TT_TXNS),
+            "holdings": {"asof": "12/12/2026", "equities": {}},
+            "tx_count": len(_TT_TXNS),
+        })
+        self.assertIn("0 new event", note2)
+
+        # Client.transactions pages through the fake session.
+        session = FakeTastySession(
+            positions={"5WJ53303": []},
+            transactions={"5WJ53303": _TT_TXNS},
+            accounts=[{"account-number": "5WJ53303", "nickname": "LSO"}],
+        )
+        client = TastyClient(CREDS, session=session)
+        got = client.transactions("5WJ53303")
+        self.assertEqual(len(got), 3)
+
+
+# Schwab API transaction shapes (Trader API transferItems).
+_SCHWAB_TXNS = [
+    {
+        "activityId": 1000003,
+        "time": "2026-12-07T15:39:54+0000",
+        "tradeDate": "2026-12-07T15:39:54+0000",
+        "type": "TRADE",
+        "status": "VALID",
+        "description": "SOLD -1 MRVL 100 11 DEC 26 130 PUT @1.41",
+        "netAmount": 139.87,
+        "transferItems": [
+            {
+                "instrument": {
+                    "assetType": "OPTION",
+                    "symbol": "MRVL  261211P00130000",
+                    "underlyingSymbol": "MRVL",
+                    "putCall": "PUT",
+                    "strikePrice": 130.0,
+                    "expirationDate": "2026-12-11T21:00:00.000Z",
+                },
+                "amount": -1.0,
+                "cost": 141.0,
+                "price": 1.41,
+                "positionEffect": "OPENING",
+            },
+            {"feeType": "COMMISSION", "cost": -1.0, "amount": 1},
+            {"feeType": "OPT_REG_FEE", "cost": -0.13, "amount": 1},
+        ],
+    },
+    {
+        "activityId": 1000004,
+        "time": "2026-12-07T22:00:00+0000",
+        "tradeDate": "2026-12-07T22:00:00+0000",
+        "type": "ACH_RECEIPT",
+        "status": "VALID",
+        "description": "ACH DEPOSIT",
+        "netAmount": 5000.0,
+        "transferItems": [],
+    },
+    {
+        "activityId": 1000005,
+        "time": "2026-12-11T21:15:00+0000",
+        "tradeDate": "2026-12-11T21:15:00+0000",
+        "type": "RECEIVE_AND_DELIVER",
+        "status": "VALID",
+        "description": "REMOVED -1 MRVL 100 11 DEC 26 130 PUT DUE TO EXPIRATION",
+        "netAmount": 0.0,
+        "transferItems": [
+            {
+                "instrument": {
+                    "assetType": "OPTION",
+                    "symbol": "MRVL  261211P00130000",
+                    "underlyingSymbol": "MRVL",
+                    "putCall": "PUT",
+                    "strikePrice": 130.0,
+                    "expirationDate": "2026-12-11T21:00:00.000Z",
+                },
+                "amount": 1.0,
+                "cost": 0.0,
+                "positionEffect": "CLOSING",
+            },
+        ],
+    },
+]
+
+
+class SchwabImport(_InTempDir):
+    def test_events_from_put_cycle(self):
+        from gui.schwab_import import (account_label, events_from_transactions,
+                                       gains_from_transactions)
+        self.assertEqual(account_label("54307060"), "54307060SCHW (LSO)")
+        events, outcomes = events_from_transactions(_SCHWAB_TXNS)
+        self.assertEqual(len(events), 1)
+        e = events[0]
+        self.assertEqual(
+            (e["sym"], e["action"], e["otype"], e["strike"], e["exp"], e["qty"]),
+            ("MRVL", "SOLD", "PUT", "130", "12/11/2026", 1))
+        self.assertAlmostEqual(e["amount"], 141.0)
+        self.assertAlmostEqual(e["fees"], 1.13)
+        self.assertEqual(outcomes[("MRVL", "12/11/2026", "130", "PUT")], "Expired")
+
+        gains = gains_from_transactions(_SCHWAB_TXNS)
+        self.assertEqual(len(gains["deposits"]), 1)
+        self.assertAlmostEqual(gains["deposits"][0]["amount"], 5000.0)
+        self.assertEqual(len(gains["opt_trades"]), 1)
+        self.assertEqual(gains["opt_trades"][0]["sym"], "MRVL")
+
+    def test_sync_merges_into_schwab_account(self):
+        from gui.schwab_import import (account_label, events_from_transactions,
+                                       gains_from_transactions)
+        p.PortfolioTab._refresh_market_prices = lambda self: None
+        tab = p.PortfolioTab()
+        events, outcomes = events_from_transactions(_SCHWAB_TXNS)
+        label = account_label("54307060")
+        note = tab.import_sync_bundle({
+            "label": label, "number": "54307060",
+            "events": events, "outcomes": outcomes,
+            "gains": gains_from_transactions(_SCHWAB_TXNS),
+            "holdings": {"asof": "12/12/2026", "equities": {}},
+            "tx_count": len(_SCHWAB_TXNS),
+        }, source="Schwab")
+        self.assertIn("1 new event", note)
+        self.assertEqual(tab._account, "54307060SCHW (LSO)")
+        rows = p._reconstruct_wheels(tab._events, tab._outcomes, tab._holdings)
+        put = next(r for r in rows if r["symbol"] == "MRVL")
+        self.assertEqual(put["status"], "Expired")
+
+
 if __name__ == "__main__":
     unittest.main()

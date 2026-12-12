@@ -1,7 +1,7 @@
 # Desktop launchers
 
-Freedesktop `.desktop` entries for pinning the two GUI apps (LSO Screener,
-ToS Returns) to the taskbar/app menu on Linux.
+Freedesktop `.desktop` entries for pinning the GUI apps (LSO Screener,
+LSO Returns, ToS Returns) to the taskbar/app menu on Linux.
 
 ## Install
 
@@ -10,7 +10,11 @@ cp desktop/*.desktop ~/.local/share/applications/
 update-desktop-database ~/.local/share/applications/
 ```
 
-Then find "LSO Screener" / "ToS Returns" in the app menu and pin to the taskbar.
+Then find "LSO Screener" / "LSO Returns" / "ToS Returns" in the app menu and pin to the taskbar.
+
+LSO Returns and ToS Returns are the same portfolio tracker (`gui/portfolio_window.py`);
+only the launcher name and window title differ. Both use `Path=` at the repo root,
+so they share the same account history files.
 
 ## Notes
 

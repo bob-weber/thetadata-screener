@@ -267,6 +267,53 @@ def price_history_intraday(client: Client, symbol: str, *, minutes: int = 30,
                         need_extended_hours_data=extended_hours))
 
 
+# ── Account ledger (portfolio sync) ───────────────────────────────────────────
+
+# Schwab only serves transactions whose start date is within this many days of
+# today — older history still needs a TOS Account Statement CSV import.
+TRANSACTIONS_MAX_DAYS = 60
+
+
+def account_numbers(client: Client) -> list[dict]:
+    """[{number, hash}] for every account on this token (hash is what other
+    account endpoints want, not the raw number)."""
+    return [{"number": str(a["accountNumber"]), "hash": a["hashValue"]}
+            for a in _json(client.get_account_numbers())]
+
+
+def transactions(client: Client, account_hash: str, *,
+                 start_date=None, end_date=None) -> list[dict]:
+    """Account ledger for ``account_hash`` (from ``account_numbers``).
+
+    ``start_date`` / ``end_date`` are ``datetime.date``. Schwab rejects a start
+    older than ``TRANSACTIONS_MAX_DAYS`` days; omitted start defaults to that
+    window (schwab-py). Returns the raw transaction list.
+    """
+    data = _json(client.get_transactions(
+        account_hash, start_date=start_date, end_date=end_date))
+    return data if isinstance(data, list) else []
+
+
+def equity_positions(client: Client, account_hash: str) -> list[dict]:
+    """Equity holdings for one account: [{symbol, shares, price}, …]."""
+    data = _json(client.get_account(
+        account_hash, fields=[Client.Account.Fields.POSITIONS]))
+    sa = data.get("securitiesAccount") or data
+    out = []
+    for p in sa.get("positions") or []:
+        inst = p.get("instrument") or {}
+        if inst.get("assetType") not in ("EQUITY", "COLLECTIVE_INVESTMENT"):
+            continue
+        shares = float(p.get("longQuantity") or 0) - float(p.get("shortQuantity") or 0)
+        if abs(shares) < 1e-9:
+            continue
+        # averagePrice is per share when present.
+        price = float(p.get("averagePrice") or p.get("averageLongPrice") or 0)
+        out.append({"symbol": inst.get("symbol", "").upper(),
+                    "shares": shares, "price": price})
+    return out
+
+
 # ── First-run login / smoke test ──────────────────────────────────────────────
 
 if __name__ == "__main__":

@@ -119,6 +119,36 @@ class TastyClient:
         return self._get(f"/accounts/{account_number}/positions"
                          ).get("data", {}).get("items", [])
 
+    def transactions(self, account_number: str, *,
+                     start_date: str | None = None,
+                     end_date: str | None = None,
+                     per_page: int = 250) -> list[dict]:
+        """Account ledger (trades, money movements, expirations, assignments).
+
+        Newest-first pages of ``per_page`` (tastytrade's max is 250). Optional
+        ``start_date`` / ``end_date`` are ``YYYY-MM-DD``. Same shape the
+        History → Transactions CSV export uses, as JSON.
+        """
+        out: list[dict] = []
+        page = 0
+        while True:
+            params: dict = {"per-page": per_page, "page-offset": page, "sort": "Asc"}
+            if start_date:
+                params["start-date"] = start_date
+            if end_date:
+                params["end-date"] = end_date
+            resp = self._get(f"/accounts/{account_number}/transactions", params=params)
+            items = resp.get("data", {}).get("items", [])
+            out.extend(items)
+            pag = resp.get("pagination") or {}
+            total_pages = pag.get("total-pages")
+            if total_pages is not None:
+                if page + 1 >= total_pages:
+                    break
+            elif len(items) < per_page:
+                break
+            page += 1
+        return out
 
     def quotes(self, equities=(), options=()) -> dict:
         """{symbol: raw quote item} for stock tickers and OCC option symbols.

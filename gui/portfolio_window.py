@@ -4,22 +4,121 @@ from PyQt6.QtWidgets import (
     QDialog, QTextBrowser, QDialogButtonBox, QToolButton, QMenu,
     QWidgetAction, QCheckBox,
 )
-from PyQt6.QtCore import QDate, QSettings
+from PyQt6.QtCore import QDate, QSettings, QThread, pyqtSignal
 
 from . import account_store
 from .positions_tab import PortfolioTab
 from .gains_tab     import GainsTab, WeeklyRorTab, _RANGE_OPTIONS
+from .tasty_import  import account_label as tt_account_label
+from .tasty_import  import fetch_account_bundle as tt_fetch_bundle
+from .schwab_import import list_accounts as schwab_list_accounts
+from .schwab_import import fetch_account_bundle as schwab_fetch_bundle
+
+
+class _AccountsListWorker(QThread):
+    """List Schwab + tastytrade accounts off the UI thread."""
+    finished_ok = pyqtSignal(dict)   # {schwab: [...], tastytrade: [...], errors: [...]}
+
+    def run(self):
+        out = {"schwab": [], "tastytrade": [], "errors": []}
+
+        try:
+            from core import schwab_client
+            if not schwab_client.SCHWAB_TOKEN_FILE.exists():
+                out["errors"].append(
+                    "Schwab: no token — run gui-env/bin/python -m core.schwab_client login")
+            else:
+                client = schwab_client.get_client(interactive=False)
+                out["schwab"] = [
+                    {**a, "source": "schwab"} for a in schwab_list_accounts(client)]
+        except Exception as e:
+            from core.schwab_client import is_auth_error
+            if is_auth_error(e):
+                out["errors"].append(
+                    "Schwab: login expired — run gui-env/bin/python -m core.schwab_client login")
+            else:
+                out["errors"].append(f"Schwab: {e}")
+
+        try:
+            from core.tastytrade_client import TASTY_CREDS_FILE, get_client
+            if not TASTY_CREDS_FILE.exists():
+                out["errors"].append(
+                    f"tastytrade: {TASTY_CREDS_FILE} not found")
+            else:
+                client = get_client()
+                out["tastytrade"] = [
+                    {"number": a["number"], "nickname": a["nickname"],
+                     "label": tt_account_label(a["number"], a["nickname"]),
+                     "source": "tastytrade"}
+                    for a in client.accounts()]
+        except Exception as e:
+            out["errors"].append(f"tastytrade: {e}")
+
+        self.finished_ok.emit(out)
+
+
+class _SyncWorker(QThread):
+    """Fetch + convert transactions for ticked Schwab and/or tastytrade accounts."""
+    progress = pyqtSignal(str)
+    finished_ok = pyqtSignal(list)   # [{bundle, source}, ...]
+    failed = pyqtSignal(str)
+
+    def __init__(self, accounts: list[dict], existing_events: dict[str, list]):
+        super().__init__()
+        self._accounts = accounts
+        self._existing = existing_events
+
+    def run(self):
+        try:
+            results = []
+            schwab = [a for a in self._accounts if a.get("source") == "schwab"]
+            tasty = [a for a in self._accounts if a.get("source") == "tastytrade"]
+
+            if schwab:
+                from core import schwab_client
+                client = schwab_client.get_client(interactive=False)
+                for acct in schwab:
+                    self.progress.emit(f"Syncing {acct['label']}…")
+                    bundle = schwab_fetch_bundle(
+                        client, acct["number"], acct["hash"],
+                        self._existing.get(acct["label"], []))
+                    results.append({"bundle": bundle, "source": "Schwab"})
+
+            if tasty:
+                from core.tastytrade_client import get_client
+                client = get_client()
+                for acct in tasty:
+                    self.progress.emit(f"Syncing {acct['label']}…")
+                    bundle = tt_fetch_bundle(
+                        client, acct["number"], acct.get("nickname") or "",
+                        self._existing.get(acct["label"], []))
+                    results.append({"bundle": bundle, "source": "tastytrade"})
+
+            self.finished_ok.emit(results)
+        except Exception as e:
+            try:
+                from core.schwab_client import is_auth_error
+                auth = is_auth_error(e)
+            except Exception:
+                auth = False
+            if auth:
+                self.failed.emit(
+                    "Schwab login expired — run: "
+                    "gui-env/bin/python -m core.schwab_client login")
+            else:
+                self.failed.emit(str(e))
 
 
 _HELP_HTML = """
 <h2>Portfolio Tracker — Calculations &amp; Methodology</h2>
 
-<p><b>Data source.</b> Everything is derived from imported <i>TOS Account
-Statement</i> CSVs (Import TOS CSV…). The parsed events — deposits/withdrawals,
-option legs, stock trades, and daily balances — are merged (de-duplicated) and
-saved per account to <code>my_option_events_&lt;acct&gt;.json</code> and
-<code>gains_history_&lt;acct&gt;.json</code>. Re-importing the same statement is
-safe; only new rows are added.</p>
+<p><b>Data source.</b> <b>Sync accounts</b> pulls transaction history from
+Schwab and/or tastytrade for the accounts you tick. Schwab's API only covers
+the last ~60 days (re-sync regularly, or keep an older TOS CSV import as the
+base). tastytrade accounts are labelled <code>TT &lt;nickname&gt;</code>;
+Schwab labels look like <code>54307060SCHW (LSO)</code>. Parsed events are
+merged (de-duplicated) into <code>my_option_events_&lt;acct&gt;.json</code> and
+<code>gains_history_&lt;acct&gt;.json</code>.</p>
 
 <p><b>Multiple accounts.</b> Each statement is routed to its own account's files
 by the account number in the statement header, so several accounts accumulate
@@ -163,10 +262,23 @@ class PortfolioWindow(QMainWindow):
         self._weekly_tab    = WeeklyRorTab()
 
         # ── Shared top bar ────────────────────────────────────────────────────
-        import_btn   = QPushButton("Import TOS CSV…")
-        # A drop-down rather than a button: tick the accounts to include, then
-        # Export. The menu is rebuilt each time it opens, so it always lists
-        # the current accounts.
+        # Sync accounts: one menu, Schwab + tastytrade checkboxes, then Sync.
+        sync_btn = QToolButton()
+        sync_btn.setText("Sync accounts ▾")
+        sync_btn.setToolTip(
+            "Pull transaction history from Schwab and/or tastytrade for the "
+            "ticked accounts. Schwab covers the last ~60 days.")
+        sync_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self._sync_menu = QMenu(sync_btn)
+        self._sync_menu.aboutToShow.connect(self._build_sync_menu)
+        sync_btn.setMenu(self._sync_menu)
+        self._sync_checks: list[QCheckBox] = []
+        self._schwab_accounts: list[dict] = []
+        self._tasty_accounts: list[dict] = []
+        self._list_worker = None
+        self._sync_worker = None
+        self._list_errors: list[str] = []
+
         export_btn   = QToolButton()
         export_btn.setText("Export for Chat ▾")
         export_btn.setToolTip("Write live positions and tag exposure for the "
@@ -209,14 +321,15 @@ class PortfolioWindow(QMainWindow):
         self._date_from.dateChanged.connect(self._emit_range)
         self._date_to.dateChanged.connect(self._emit_range)
 
-        import_btn.clicked.connect(self._positions_tab.import_csv)
         clear_btn.clicked.connect(self._clear_account)
 
+        self._status_lbl = status_lbl
         self._positions_tab.status_changed.connect(status_lbl.setText)
         self._positions_tab.csv_imported.connect(self._on_imported)
+        self._positions_tab.sync_finished.connect(self._on_broker_synced)
 
         bar = QHBoxLayout()
-        bar.addWidget(import_btn)
+        bar.addWidget(sync_btn)
         bar.addWidget(export_btn)
         bar.addWidget(clear_btn)
         bar.addSpacing(12)
@@ -308,7 +421,7 @@ class PortfolioWindow(QMainWindow):
         self._export_checks = []
         accounts = account_store.list_accounts()
         if not accounts:
-            menu.addAction("No accounts imported").setEnabled(False)
+            menu.addAction("No accounts synced yet").setEnabled(False)
             return
 
         saved = QSettings("lso-tools", "portfolio").value(
@@ -382,6 +495,175 @@ class PortfolioWindow(QMainWindow):
         self._gains_tab.process_csv(path, account)
         self._refresh_accounts(active=account)
         self._on_data_changed()
+
+    def _on_broker_synced(self, account: str, gains: object):
+        """Merge gains history for one synced broker account."""
+        if isinstance(gains, dict):
+            self._gains_tab.merge_parsed(account, gains)
+
+    # ── Sync accounts (Schwab + tastytrade) ───────────────────────────────────
+    def _load_cached_accounts(self):
+        """Restore last broker account lists from QSettings."""
+        if not self._schwab_accounts:
+            for raw in QSettings("lso-tools", "portfolio").value(
+                    "schwab_accounts", [], type=list):
+                parts = str(raw).split("|", 2)
+                if len(parts) == 3:
+                    self._schwab_accounts.append({
+                        "number": parts[0], "hash": parts[1], "label": parts[2],
+                        "source": "schwab"})
+        if not self._tasty_accounts:
+            for raw in QSettings("lso-tools", "portfolio").value(
+                    "tasty_accounts", [], type=list):
+                parts = str(raw).split("|", 2)
+                if len(parts) == 3:
+                    self._tasty_accounts.append({
+                        "number": parts[0], "nickname": parts[1],
+                        "label": parts[2], "source": "tastytrade"})
+
+    def _build_sync_menu(self):
+        """Checkbox list of every Schwab + tastytrade account, then Sync."""
+        menu = self._sync_menu
+        menu.clear()
+        self._sync_checks = []
+        self._load_cached_accounts()
+
+        if not self._schwab_accounts and not self._tasty_accounts:
+            menu.addAction("Fetching accounts…").setEnabled(False)
+            self._start_account_list()
+            return
+
+        chosen = set(QSettings("lso-tools", "portfolio").value(
+            "sync_accounts", [], type=list))
+        if not chosen:
+            chosen = ({a["label"] for a in self._schwab_accounts}
+                      | {a["label"] for a in self._tasty_accounts})
+
+        def _add_group(title: str, accounts: list[dict]):
+            if not accounts:
+                return
+            hdr = menu.addAction(title)
+            hdr.setEnabled(False)
+            for acct in accounts:
+                tip = f"{acct['source']} {acct['number']}"
+                box = QCheckBox(acct["label"])
+                box.setToolTip(tip)
+                box.setChecked(acct["label"] in chosen)
+                box.setProperty("sync_source", acct["source"])
+                box.setProperty("sync_number", acct["number"])
+                box.setProperty("sync_hash", acct.get("hash") or "")
+                box.setProperty("sync_nickname", acct.get("nickname") or "")
+                box.setStyleSheet("QCheckBox { padding: 3px 12px; }")
+                box.toggled.connect(self._save_sync_choice)
+                act = QWidgetAction(menu)
+                act.setDefaultWidget(box)
+                menu.addAction(act)
+                self._sync_checks.append(box)
+
+        _add_group("Schwab", self._schwab_accounts)
+        _add_group("tastytrade", self._tasty_accounts)
+
+        if self._list_errors:
+            menu.addSeparator()
+            for err in self._list_errors:
+                menu.addAction(err[:72]).setEnabled(False)
+
+        menu.addSeparator()
+        menu.addAction("Refresh account list", self._start_account_list)
+        menu.addAction("Sync…", self._sync_selected)
+
+    def _ticked_sync_accounts(self) -> list[dict]:
+        out = []
+        for box in self._sync_checks:
+            if not box.isChecked():
+                continue
+            out.append({
+                "source": box.property("sync_source"),
+                "number": box.property("sync_number"),
+                "hash": box.property("sync_hash") or "",
+                "nickname": box.property("sync_nickname") or "",
+                "label": box.text(),
+            })
+        return out
+
+    def _save_sync_choice(self):
+        QSettings("lso-tools", "portfolio").setValue(
+            "sync_accounts",
+            [a["label"] for a in self._ticked_sync_accounts()])
+
+    def _start_account_list(self):
+        if self._list_worker and self._list_worker.isRunning():
+            return
+        self._status_lbl.setText("Fetching accounts…")
+        self._list_worker = _AccountsListWorker()
+        self._list_worker.finished_ok.connect(self._on_accounts_listed)
+        self._list_worker.start()
+
+    def _on_accounts_listed(self, payload: dict):
+        self._schwab_accounts = payload.get("schwab") or []
+        self._tasty_accounts = payload.get("tastytrade") or []
+        self._list_errors = payload.get("errors") or []
+        QSettings("lso-tools", "portfolio").setValue(
+            "schwab_accounts",
+            [f"{a['number']}|{a['hash']}|{a['label']}"
+             for a in self._schwab_accounts])
+        QSettings("lso-tools", "portfolio").setValue(
+            "tasty_accounts",
+            [f"{a['number']}|{a.get('nickname', '')}|{a['label']}"
+             for a in self._tasty_accounts])
+        n = len(self._schwab_accounts) + len(self._tasty_accounts)
+        msg = f"{n} account(s) available to sync."
+        if self._list_errors:
+            msg += " " + "; ".join(self._list_errors)
+        self._status_lbl.setText(msg)
+        if self._sync_menu.isVisible():
+            self._build_sync_menu()
+
+    def _sync_selected(self):
+        accounts = self._ticked_sync_accounts()
+        if not accounts:
+            QMessageBox.information(self, "Sync accounts",
+                                    "Tick at least one account to sync.")
+            return
+        if self._sync_worker and self._sync_worker.isRunning():
+            QMessageBox.information(self, "Sync accounts",
+                                    "A sync is already running.")
+            return
+
+        existing = {}
+        for acct in accounts:
+            path = account_store.events_path(acct["label"])
+            if path.exists():
+                try:
+                    from .positions_tab import _load_account_file
+                    events, _, _ = _load_account_file(path)
+                    existing[acct["label"]] = events
+                except Exception:
+                    existing[acct["label"]] = []
+
+        self._status_lbl.setText("Syncing accounts…")
+        self._sync_worker = _SyncWorker(accounts, existing)
+        self._sync_worker.progress.connect(self._status_lbl.setText)
+        self._sync_worker.finished_ok.connect(self._on_sync_done)
+        self._sync_worker.failed.connect(self._on_sync_failed)
+        self._sync_worker.start()
+
+    def _on_sync_done(self, results: list):
+        notes = []
+        last = ""
+        for row in results:
+            bundle = row["bundle"]
+            notes.append(self._positions_tab.import_sync_bundle(
+                bundle, source=row["source"]))
+            last = bundle["label"]
+        if last:
+            self._refresh_accounts(active=last)
+            self._on_data_changed()
+        self._status_lbl.setText(" | ".join(notes) if notes else "Sync complete.")
+
+    def _on_sync_failed(self, msg: str):
+        self._status_lbl.setText(f"Sync failed: {msg}")
+        QMessageBox.warning(self, "Sync accounts", msg)
 
     def _clear_account(self):
         acct = self._account_combo.currentData()

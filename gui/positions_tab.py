@@ -251,6 +251,9 @@ class _PriceWorker(QThread):
 
 class PortfolioTab(QWidget):
     csv_imported    = pyqtSignal(str, str)   # (file path, account) after a successful import
+    # Broker sync finished for one account: (account label, gains_tab dict)
+    tasty_synced    = pyqtSignal(str, object)  # alias kept; prefer sync_finished
+    sync_finished   = pyqtSignal(str, object)
     account_changed = pyqtSignal(str)        # account label text
     closed_count_changed = pyqtSignal(int)   # rows on the Closed tab, for its title
     status_changed  = pyqtSignal(str)        # status bar text
@@ -651,41 +654,18 @@ class PortfolioTab(QWidget):
 
     # ── persistence ───────────────────────────────────────────────────────────
 
-    # ── CSV import ────────────────────────────────────────────────────────────
+    # ── CSV / tastytrade import ───────────────────────────────────────────────
 
-    def import_csv(self):
-        path = open_path(self, "portfolio", "import_dir", "Import TOS Account Statement",
-                         "CSV files (*.csv);;All files (*)")
-        if not path:
-            return
-
-        rows = list(csv.reader(io.StringIO(
-            Path(path).read_text(encoding="utf-8-sig", errors="replace"))))
-        account      = (_parse_account(rows) or "").strip()
-        new_events   = _collect_cash_events(rows)
-        new_outcomes = _build_rad_outcomes(rows)
-        stks = _parse_equities(rows)
-
-        if not new_events and not stks:
-            QMessageBox.warning(self, "Import", "No option or equity positions found.")
-            return
-
-        # Route to the statement's own account bucket. Importing a different
-        # account's statement loads (or creates) that account and merges into it,
-        # never discarding the account we were previously viewing.
-        target = account or self._account or DEFAULT_ACCT
+    def _merge_events(self, target: str, new_events: list[dict],
+                      new_outcomes: dict, holdings: dict | None = None
+                      ) -> tuple[int, int, bool]:
+        """Merge events/outcomes into ``target``'s bucket. Returns
+        (added_events, upgraded, switched_account)."""
         switched = bool(self._account and target != self._account)
         if target != self._account:
             self._account = target
             self._events, self._outcomes = self._read_events(target)
 
-        def _cell(table, row, col):
-            it = table.item(row, col)
-            return it.text().strip() if it else ""
-
-        # Events stored before a field existed (action/roll) can't be repaired by
-        # re-importing — the uid is unchanged, so the merge below adds nothing.
-        # Patch them in place from their incoming twin instead.
         by_uid: dict[tuple, list[dict]] = {}
         for e in self._events:
             by_uid.setdefault(_event_uid(e), []).append(e)
@@ -729,11 +709,39 @@ class PortfolioTab(QWidget):
         added_evs -= _drop_split_roll_duplicates(self._events)
 
         self._outcomes.update(new_outcomes)
-        # Holdings as of the statement's last row. Only a newer statement
-        # replaces them: importing an old one must not roll the snapshot back.
+        if holdings and holdings.get("equities") is not None:
+            asof = _parse_mdy(holdings.get("asof", ""))
+            cur = _parse_mdy(self._holdings.get("asof", "")) if self._holdings else None
+            if asof and (cur is None or asof >= cur):
+                self._holdings = holdings
+        self._save_events()
+        self._rebuild_options_table()
+        return added_evs, upgraded, switched
+
+    def import_csv(self):
+        path = open_path(self, "portfolio", "import_dir", "Import TOS Account Statement",
+                         "CSV files (*.csv);;All files (*)")
+        if not path:
+            return
+
+        rows = list(csv.reader(io.StringIO(
+            Path(path).read_text(encoding="utf-8-sig", errors="replace"))))
+        account      = (_parse_account(rows) or "").strip()
+        new_events   = _collect_cash_events(rows)
+        new_outcomes = _build_rad_outcomes(rows)
+        stks = _parse_equities(rows)
+
+        if not new_events and not stks:
+            QMessageBox.warning(self, "Import", "No option or equity positions found.")
+            return
+
+        # Route to the statement's own account bucket. Importing a different
+        # account's statement loads (or creates) that account and merges into it,
+        # never discarding the account we were previously viewing.
+        target = account or self._account or DEFAULT_ACCT
         asof = _snapshot_asof(rows, new_events)
-        cur  = _parse_mdy(self._holdings.get("asof", "")) if self._holdings else None
-        if asof and (cur is None or asof >= cur):
+        holdings = None
+        if asof:
             equities = {}
             for h in stks:
                 try:
@@ -741,9 +749,10 @@ class PortfolioTab(QWidget):
                                              "price":  float(h["cost_basis"])}
                 except (KeyError, ValueError):
                     continue
-            self._holdings = {"asof": asof.strftime("%m/%d/%Y"), "equities": equities}
-        self._save_events()
-        self._rebuild_options_table()
+            holdings = {"asof": asof.strftime("%m/%d/%Y"), "equities": equities}
+
+        added_evs, upgraded, switched = self._merge_events(
+            target, new_events, new_outcomes, holdings)
 
         opt_rows = self._opt_table.rowCount() + self._closed_table.rowCount()
         note = f"Imported {added_evs} new event(s) → {opt_rows} cycle(s)."
@@ -754,6 +763,29 @@ class PortfolioTab(QWidget):
         self.status_changed.emit(note)
         self.account_changed.emit(self._account)
         self.csv_imported.emit(path, self._account)
+
+    def import_sync_bundle(self, bundle: dict, *, source: str = "broker") -> str:
+        """Merge one broker-sync bundle (Schwab or tastytrade); returns a status note."""
+        target = bundle["label"]
+        added, upgraded, switched = self._merge_events(
+            target, bundle["events"], bundle["outcomes"], bundle.get("holdings"))
+        opt_rows = self._opt_table.rowCount() + self._closed_table.rowCount()
+        note = (f"Synced {bundle.get('tx_count', 0)} {source} row(s) → "
+                f"{added} new event(s), {opt_rows} cycle(s).")
+        if upgraded:
+            note += f" Upgraded {upgraded} stored event(s)."
+        if switched:
+            note = f"Switched to account {self._account}. " + note
+        self.status_changed.emit(note)
+        self.account_changed.emit(self._account)
+        gains = bundle.get("gains") or {}
+        self.sync_finished.emit(self._account, gains)
+        self.tasty_synced.emit(self._account, gains)  # backwards-compatible
+        return note
+
+    def import_tasty_bundle(self, bundle: dict) -> str:
+        """Merge one tastytrade sync bundle; returns a status note."""
+        return self.import_sync_bundle(bundle, source="tastytrade")
 
     def _reset_data(self):
         """Wipe the active account's stored events (no confirmation)."""

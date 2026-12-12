@@ -577,10 +577,16 @@ _OPT_VERT_RE = re.compile(
 _OPT_SINGLE_RE = re.compile(
     r'\b(?P<action>SOLD|BOT)\s+(?P<qty>[+-]?\d+)\s+(?P<symbol>\S+)\s+100.*?'
     r'(?P<exp>\d{1,2}\s+[A-Z]{3}\s+\d{2,4})\s+(?P<strike>[\d.]+)\s+(?P<type>PUT|CALL)', re.IGNORECASE)
+# tastytrade History → Transactions description, e.g.
+# "Sold 1 MRVL 12/11/26 Put 130.00 @ 1.41"
+_OPT_TT_RE = re.compile(
+    r'\b(?P<action>Sold|Bought)\s+(?P<qty>\d+)\s+(?P<symbol>[A-Z][A-Z0-9.]{0,9})\s+'
+    r'(?P<exp>\d{1,2}/\d{1,2}/\d{2,4})\s+(?P<type>Put|Call)\s+(?P<strike>[\d.]+)',
+    re.IGNORECASE)
 
 
 def _parse_exp_date(s: str) -> date | None:
-    for fmt in ("%d %b %y", "%d %b %Y"):
+    for fmt in ("%d %b %y", "%d %b %Y", "%m/%d/%y", "%m/%d/%Y"):
         try:
             return datetime.strptime(s.strip(), fmt).date()
         except ValueError:
@@ -619,13 +625,22 @@ def _parse_opt_leg(desc: str) -> dict | None:
         if v is not None:
             return _vertical_leg(v)
         m = _OPT_SINGLE_RE.search(desc)
+    if m is None:
+        m = _OPT_TT_RE.search(desc)
+        is_roll = False
     if not m:
         return None
     exp = _parse_exp_date(m.group("exp"))
     if exp is None:
         return None
+    action = m.group("action").upper()
+    # tastytrade uses Sold/Bought; TOS uses SOLD/BOT.
+    if action == "SOLD" or action.startswith("SELL"):
+        action = "SOLD"
+    elif action == "BOUGHT" or action.startswith("BUY") or action == "BOT":
+        action = "BOT"
     leg = {
-        "action":  m.group("action").upper(),
+        "action":  action,
         "qty":     int(m.group("qty")),
         "symbol":  m.group("symbol").upper(),
         "exp":     exp,
@@ -639,6 +654,37 @@ def _parse_opt_leg(desc: str) -> dict | None:
     if groups.get("close_exp"):
         leg["close_exp"] = _parse_exp_date(groups["close_exp"])
     return leg
+
+
+def _leg_from_trade(t: dict) -> dict | None:
+    """Option leg for Weekly RoR: structured sync fields, else description parse.
+
+    tastytrade sync stores sym/strike/exp/otype/action/qty alongside desc so a
+    re-sync isn't required when description formats drift; TOS imports still
+    rely on the Cash Balance description.
+    """
+    if all(k in t for k in ("sym", "strike", "exp", "otype", "action", "qty")):
+        exp = t["exp"]
+        if isinstance(exp, str):
+            exp = (date.fromisoformat(exp[:10]) if "-" in exp
+                   else _parse_exp_date(exp))
+        if exp is None:
+            return None
+        action = str(t["action"]).upper()
+        if action.startswith("SELL") or action == "SOLD":
+            action = "SOLD"
+        elif action.startswith("BUY") or action in ("BOT", "BOUGHT"):
+            action = "BOT"
+        return {
+            "action": action,
+            "qty": int(t["qty"]),
+            "symbol": str(t["sym"]).upper(),
+            "exp": exp,
+            "strike": float(t["strike"]),
+            "type": str(t["otype"]).upper(),
+            "is_roll": bool(t.get("roll") or t.get("is_roll")),
+        }
+    return _parse_opt_leg(t.get("desc", ""))
 
 
 def _drop_split_roll_duplicates(opt_trades: list[dict]) -> int:
@@ -655,7 +701,7 @@ def _drop_split_roll_duplicates(opt_trades: list[dict]) -> int:
     singles: dict[tuple, list[int]] = {}
     combos: list[tuple[dict, dict]] = []
     for i, t in enumerate(opt_trades):
-        leg = _parse_opt_leg(t.get("desc", ""))
+        leg = _leg_from_trade(t)
         if not leg:
             continue
         if leg["is_roll"]:
@@ -781,7 +827,7 @@ def _weekly_allocated_ror(data: dict, sel, range_from: str | None,
     """
     parsed: list[tuple[date, dict]] = []
     for t in data.get("opt_trades", []):
-        leg = _parse_opt_leg(t.get("desc", ""))
+        leg = _leg_from_trade(t)
         if not leg:
             continue
         try:
@@ -994,6 +1040,12 @@ class GainsTab(QWidget):
             parsed = parse_statement(Path(path))
         except ValueError:
             return
+        self.merge_parsed(account, parsed)
+
+    def merge_parsed(self, account: str, parsed: dict):
+        """Merge a pre-parsed gains dict (TOS CSV or tastytrade sync) into ``account``."""
+        if not account or not parsed:
+            return
         self._account = account
         self._data = _load_history(gains_path(account))
         merge_statement(self._data, parsed)
@@ -1070,7 +1122,7 @@ class GainsTab(QWidget):
         full = reconstruct(prepared(self._data, self._account))
         if not full:
             for ax in (self._ax1, self._ax2):
-                ax.text(0.5, 0.5, "Import a TOS CSV in the Positions tab",
+                ax.text(0.5, 0.5, "Sync accounts to load history",
                         ha="center", va="center", transform=ax.transAxes,
                         fontsize=11, color="gray")
             self._canvas.draw()
@@ -1226,7 +1278,7 @@ class WeeklyRorTab(QWidget):
         self._ax_r.clear()
 
         if not (self._data.get("opt_trades") or self._data.get("stk_trades")):
-            self._empty("Import a TOS CSV in the Positions tab")
+            self._empty("Sync accounts to load history")
             return
 
         wk = _weekly_allocated_ror(
@@ -1255,11 +1307,16 @@ class WeeklyRorTab(QWidget):
                 return FUTURE
             return "#5cb85c" if val >= 0 else "#d9534f"
 
+        # One bar per week, centred on that week's Monday. Width leaves a gap
+        # between neighbours; a short history pads the x-axis so a single bar
+        # doesn't stretch across the whole chart.
+        _BAR_DAYS = 5.0
+        _MIN_WEEKS = 12          # ~quarter; short books sit on the left
         x = mdates.date2num(weeks)
         colors = [_cat_color(w, v) for w, v in zip(weeks, realized)]
 
         # ── Top: realized gain/loss in dollars ──────────────────────────────
-        self._ax_d.bar(x, realized, width=6.0, align="edge", color=colors,
+        self._ax_d.bar(x, realized, width=_BAR_DAYS, align="center", color=colors,
                        alpha=0.85, linewidth=0)
         self._ax_d.bar([], [], color="#5cb85c", label="Gain")
         self._ax_d.bar([], [], color="#d9534f", label="Loss")
@@ -1277,13 +1334,18 @@ class WeeklyRorTab(QWidget):
         self._ax_d.tick_params(labelbottom=False)
 
         # ── Bottom: return on allocated capital (%) ─────────────────────────
-        bars_r = self._ax_r.bar(x, ror, width=6.0, align="edge", color=colors,
+        bars_r = self._ax_r.bar(x, ror, width=_BAR_DAYS, align="center", color=colors,
                                 alpha=0.85, linewidth=0)
         self._ax_r.axhline(0, color="0.5", linewidth=0.6)
         self._ax_r.yaxis.set_major_formatter(plt.FuncFormatter(lambda v, _: f"{v:+.1f}%"))
         self._ax_r.set_ylabel("RoR (% of allocated)")
         self._ax_r.grid(True, axis="y", alpha=0.3)
-        loc = mdates.AutoDateLocator()
+        # Monday ticks when the axis is the padded short span; auto otherwise
+        # so a year of weeks doesn't get 52 labels.
+        if len(weeks) <= _MIN_WEEKS:
+            loc = mdates.WeekdayLocator(byweekday=mdates.MO, interval=2)
+        else:
+            loc = mdates.AutoDateLocator()
         self._ax_r.xaxis.set_major_locator(loc)
         self._ax_r.xaxis.set_major_formatter(mdates.ConciseDateFormatter(loc))
 
@@ -1299,6 +1361,16 @@ class WeeklyRorTab(QWidget):
                 xytext=(0, 4 if r >= 0 else -4), textcoords="offset points",
                 ha="center", va="bottom" if r >= 0 else "top",
                 fontsize=lbl_size, color=lbl_color)
+
+        # Keep short histories left-aligned under a fixed minimum span so one
+        # week stays a ~1/12-width bar instead of filling the axes.
+        lo = float(min(x)) - _BAR_DAYS / 2 - 1
+        hi = float(max(x)) + _BAR_DAYS / 2 + 1
+        min_span = _MIN_WEEKS * 7.0
+        if hi - lo < min_span:
+            hi = lo + min_span
+        for ax in (self._ax_d, self._ax_r):
+            ax.set_xlim(lo, hi)
 
         tot_real  = sum(realized)
         active    = [a for a in allocated if a > 0]
