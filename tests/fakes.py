@@ -65,10 +65,12 @@ class FakeTastySession:
     way tastytrade does (string prices, unknown symbols omitted)."""
 
     def __init__(self, positions=None, token_status=200, quotes=None, chains=None,
-                 fail=None, accounts=None, instruments=None, transactions=None):
+                 fail=None, accounts=None, instruments=None, transactions=None,
+                 balances=None):
         self.headers = {}
         self.positions = positions or {}    # {account number: [items]}
         self.transactions = transactions or {}  # {account number: [items]}
+        self.balances = balances or {}      # {account number: balance object}
         self.accounts = accounts            # raw account dicts; default from positions
         self.token_status = token_status
         self.quotes = quotes or {}          # {symbol: raw item}
@@ -115,6 +117,10 @@ class FakeTastySession:
         if url.endswith("/positions"):
             num = url.rsplit("/", 2)[-2]
             return _HttpResp({"data": {"items": self.positions.get(num, [])}})
+        if url.endswith("/balances"):
+            num = url.rsplit("/", 2)[-2]
+            bal = getattr(self, "balances", None) or {}
+            return _HttpResp({"data": bal.get(num, {})})
         raise AssertionError(f"unexpected GET {url}")
 
 

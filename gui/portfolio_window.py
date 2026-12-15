@@ -1,10 +1,13 @@
+from datetime import datetime
+
 from PyQt6.QtWidgets import (
     QMainWindow, QTabWidget, QWidget, QVBoxLayout, QHBoxLayout,
     QPushButton, QLabel, QComboBox, QDateEdit, QMessageBox,
     QDialog, QTextBrowser, QDialogButtonBox, QToolButton, QMenu,
-    QWidgetAction, QCheckBox,
+    QWidgetAction, QCheckBox, QPlainTextEdit,
 )
 from PyQt6.QtCore import QDate, QSettings, QThread, pyqtSignal
+from PyQt6.QtGui import QFont
 
 from . import account_store
 from .positions_tab import PortfolioTab
@@ -112,18 +115,21 @@ class _SyncWorker(QThread):
 _HELP_HTML = """
 <h2>Portfolio Tracker — Calculations &amp; Methodology</h2>
 
-<p><b>Data source.</b> <b>Sync accounts</b> pulls transaction history from
-Schwab and/or tastytrade for the accounts you tick. Schwab's API only covers
-the last ~60 days (re-sync regularly, or keep an older TOS CSV import as the
-base). tastytrade accounts are labelled <code>TT &lt;nickname&gt;</code>;
-Schwab labels look like <code>54307060SCHW (LSO)</code>. Parsed events are
-merged (de-duplicated) into <code>my_option_events_&lt;acct&gt;.json</code> and
+<p><b>Data source.</b> <b>Sync accounts</b> pulls transaction history and
+available cash for new trades from Schwab and/or tastytrade for the accounts
+you tick. Schwab's API only covers the last ~60 days (re-sync regularly, or
+keep an older TOS CSV import as the base). tastytrade accounts are labelled
+<code>TT &lt;nickname&gt;</code>; Schwab labels look like
+<code>54307060SCHW (LSO)</code>. Parsed events are merged (de-duplicated) into
+<code>my_option_events_&lt;acct&gt;.json</code> and
 <code>gains_history_&lt;acct&gt;.json</code>.</p>
 
 <p><b>Multiple accounts.</b> Each statement is routed to its own account's files
 by the account number in the statement header, so several accounts accumulate
 history side by side. Pick the account to view with the <b>Account</b> selector
-in the top bar; importing a statement switches to (or creates) that account.
+in the top bar; <b>Available cash</b> next to it is free cash for new CSPs from
+the last sync (Schwab cash-available / non-marginable BP; tastytrade derivative
+buying power). Importing a statement switches to (or creates) that account.
 <b>Clear Account</b> erases only the selected account's history. History grows
 across years as you import — you don't need to keep the CSVs.</p>
 
@@ -143,6 +149,10 @@ called away — move to the <b>Closed</b> tab, which shows their P&amp;L and is
 filtered by the Range selector on the date each cycle opened. P&amp;L and RoR include all premiums plus the stock outcome,
 net of fees. A roll — including one that changes strike — stays on the same
 line, so a put rolled 12.5 → 13 and then assigned carries both strikes' premium.</p>
+<p><b>OTM %</b> is how far the live option strike sits out of the money, as a
+percent of the Market price: a put is (price − strike) ÷ price, a call is
+(strike − price) ÷ price. In the money is negative. Uncovered share
+rows and Blended rows leave it blank.</p>
 <p><b>Target prices</b> (per share, net of fees):</p>
 <ul>
 <li><b>Assn/Buy Price</b> — what the shares cost: the strike for assigned
@@ -278,6 +288,8 @@ class PortfolioWindow(QMainWindow):
         self._list_worker = None
         self._sync_worker = None
         self._list_errors: list[str] = []
+        self._activity_log: list[str] = []
+        self._log_view: QPlainTextEdit | None = None
 
         export_btn   = QToolButton()
         export_btn.setText("Export for Chat ▾")
@@ -295,6 +307,11 @@ class PortfolioWindow(QMainWindow):
         self._account_combo = QComboBox()
         self._account_combo.setMinimumWidth(140)
         self._account_combo.currentIndexChanged.connect(self._on_account_selected)
+        self._cash_lbl = QLabel("")
+        self._cash_lbl.setToolTip(
+            "Cash available for new trades (CSPs / cash buys), "
+            "from the last Sync accounts pull.")
+        self._cash_lbl.setStyleSheet("color: #2a6;")
         status_lbl   = QLabel("")
 
         # Global time/range control — drives both the Positions table and chart.
@@ -324,7 +341,8 @@ class PortfolioWindow(QMainWindow):
         clear_btn.clicked.connect(self._clear_account)
 
         self._status_lbl = status_lbl
-        self._positions_tab.status_changed.connect(status_lbl.setText)
+        # Detail lines go to Help → Activity Log; the bar stays short.
+        self._positions_tab.status_changed.connect(self._on_status_msg)
         self._positions_tab.csv_imported.connect(self._on_imported)
         self._positions_tab.sync_finished.connect(self._on_broker_synced)
 
@@ -339,6 +357,7 @@ class PortfolioWindow(QMainWindow):
         bar.addSpacing(16)
         bar.addWidget(account_lbl)
         bar.addWidget(self._account_combo)
+        bar.addWidget(self._cash_lbl)
         bar.addStretch()
         bar.addWidget(status_lbl)
 
@@ -362,12 +381,70 @@ class PortfolioWindow(QMainWindow):
         self.setCentralWidget(root)
 
         help_menu = self.menuBar().addMenu("&Help")
-        act = help_menu.addAction("Calculations && Methodology")
-        act.triggered.connect(self._show_help)
+        help_menu.addAction("Activity Log", self._show_activity_log)
+        help_menu.addAction("Calculations && Methodology", self._show_help)
 
         self._refresh_accounts()   # populate combo + load the initial account
         self._init_custom_dates()  # the account's data span; empty before the load
         self._emit_range()        # apply the default ("All Time") to every tab
+
+    def _append_log(self, msg: str):
+        """Timestamp a line into the session activity log (Help → Activity Log)."""
+        msg = (msg or "").strip()
+        if not msg:
+            return
+        line = f"{datetime.now():%H:%M:%S}  {msg}"
+        self._activity_log.append(line)
+        if self._log_view is not None:
+            self._log_view.appendPlainText(line)
+
+    def _set_status(self, msg: str, *, log: bool = True):
+        """Update the top-bar status; optionally mirror to the activity log."""
+        if log:
+            self._append_log(msg)
+        self._status_lbl.setText(msg)
+
+    def _on_status_msg(self, msg: str):
+        """Positions-tab notes: always log; only short ones stay on the bar."""
+        self._append_log(msg)
+        # Per-account sync detail is logged; the bar gets a one-line summary
+        # from _on_sync_done instead.
+        if " row(s) → " in msg:
+            return
+        self._status_lbl.setText(msg)
+
+    def _show_activity_log(self):
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Activity Log")
+        dlg.resize(720, 420)
+        lay = QVBoxLayout(dlg)
+        view = QPlainTextEdit()
+        view.setReadOnly(True)
+        view.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        font = QFont("monospace")
+        font.setStyleHint(QFont.StyleHint.TypeWriter)
+        view.setFont(font)
+        view.setPlainText("\n".join(self._activity_log) or "(No activity yet.)")
+        if self._activity_log:
+            cursor = view.textCursor()
+            cursor.movePosition(cursor.MoveOperation.End)
+            view.setTextCursor(cursor)
+        lay.addWidget(view)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        clear_btn = buttons.addButton("Clear", QDialogButtonBox.ButtonRole.ActionRole)
+        clear_btn.clicked.connect(lambda: self._clear_activity_log(view))
+        buttons.rejected.connect(dlg.reject)
+        buttons.accepted.connect(dlg.accept)
+        lay.addWidget(buttons)
+        self._log_view = view
+        try:
+            dlg.exec()
+        finally:
+            self._log_view = None
+
+    def _clear_activity_log(self, view: QPlainTextEdit):
+        self._activity_log.clear()
+        view.setPlainText("(No activity yet.)")
 
     def _show_help(self):
         dlg = QDialog(self)
@@ -485,9 +562,24 @@ class PortfolioWindow(QMainWindow):
         self._account_combo.setEnabled(bool(accounts))
 
         self._activate_account(active)
+        self._refresh_cash_label()
+
+    def _refresh_cash_label(self):
+        """Show available cash for the account currently on screen."""
+        if not self._account_combo.currentData():
+            self._cash_lbl.setText("")
+            return
+        cash = self._positions_tab.available_cash()
+        if cash is None:
+            self._cash_lbl.setText("Available cash: — (Sync to refresh)")
+            self._cash_lbl.setStyleSheet("color: #888;")
+        else:
+            self._cash_lbl.setText(f"Available cash: ${cash:,.0f}")
+            self._cash_lbl.setStyleSheet("color: #2a6; font-weight: bold;")
 
     def _on_account_selected(self):
         self._activate_account(self._account_combo.currentData() or "")
+        self._refresh_cash_label()
         self._on_data_changed()
 
     def _on_imported(self, path: str, account: str):
@@ -594,7 +686,7 @@ class PortfolioWindow(QMainWindow):
     def _start_account_list(self):
         if self._list_worker and self._list_worker.isRunning():
             return
-        self._status_lbl.setText("Fetching accounts…")
+        self._set_status("Fetching accounts…")
         self._list_worker = _AccountsListWorker()
         self._list_worker.finished_ok.connect(self._on_accounts_listed)
         self._list_worker.start()
@@ -614,8 +706,10 @@ class PortfolioWindow(QMainWindow):
         n = len(self._schwab_accounts) + len(self._tasty_accounts)
         msg = f"{n} account(s) available to sync."
         if self._list_errors:
-            msg += " " + "; ".join(self._list_errors)
-        self._status_lbl.setText(msg)
+            for err in self._list_errors:
+                self._append_log(err)
+            msg += f" ({len(self._list_errors)} warning(s) — see Help → Activity Log)"
+        self._set_status(msg)
         if self._sync_menu.isVisible():
             self._build_sync_menu()
 
@@ -636,33 +730,38 @@ class PortfolioWindow(QMainWindow):
             if path.exists():
                 try:
                     from .positions_tab import _load_account_file
-                    events, _, _ = _load_account_file(path)
+                    events, _, _, _ = _load_account_file(path)
                     existing[acct["label"]] = events
                 except Exception:
                     existing[acct["label"]] = []
 
-        self._status_lbl.setText("Syncing accounts…")
+        self._set_status(f"Syncing {len(accounts)} account(s)…")
         self._sync_worker = _SyncWorker(accounts, existing)
-        self._sync_worker.progress.connect(self._status_lbl.setText)
+        self._sync_worker.progress.connect(
+            lambda m: self._set_status(m, log=False))
         self._sync_worker.finished_ok.connect(self._on_sync_done)
         self._sync_worker.failed.connect(self._on_sync_failed)
         self._sync_worker.start()
 
     def _on_sync_done(self, results: list):
-        notes = []
         last = ""
         for row in results:
             bundle = row["bundle"]
-            notes.append(self._positions_tab.import_sync_bundle(
-                bundle, source=row["source"]))
+            # import_sync_bundle emits status_changed → Activity Log only.
+            self._positions_tab.import_sync_bundle(
+                bundle, source=row["source"])
             last = bundle["label"]
         if last:
             self._refresh_accounts(active=last)
             self._on_data_changed()
-        self._status_lbl.setText(" | ".join(notes) if notes else "Sync complete.")
+        else:
+            self._refresh_cash_label()
+        n = len(results)
+        self._set_status(
+            f"Synced {n} account(s)." if n else "Sync complete.")
 
     def _on_sync_failed(self, msg: str):
-        self._status_lbl.setText(f"Sync failed: {msg}")
+        self._set_status(f"Sync failed: {msg}")
         QMessageBox.warning(self, "Sync accounts", msg)
 
     def _clear_account(self):

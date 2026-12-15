@@ -36,6 +36,7 @@ _OPT_COLUMNS = [
     ("qty",        "Qty",               "edit"),
     ("unit",       "Unit",              "calc"),   # what Qty counts: contracts or shares
     ("strike",     "Strike",            "edit"),
+    ("otm",        "OTM %",             "calc"),   # how far the strike is OTM vs Market; ITM is negative
     ("capital",    "Capital",           "calc"),   # at risk now; live rows only
     ("capital_pct","% of Book",         "calc"),
     ("premium",    "Premium ($)",       "edit"),   # total option premium collected (puts + calls)
@@ -87,6 +88,7 @@ _O_SYM_COL       = _oc("symbol")
 _O_MARKET_COL    = _oc("market")
 _O_LIFECYCLE_COL = _oc("lifecycle")
 _O_STRIKE_COL    = _oc("strike")
+_O_OTM_COL       = _oc("otm")
 _O_CB_COL        = _oc("cost_basis")
 _O_OPENED_COL    = _oc("opened")
 _O_EXP_COL       = _oc("expiration")
@@ -169,6 +171,15 @@ def _sort_value(field: str, row: dict, prices: dict):
     if field == "market":
         price = prices.get(row.get("symbol", ""))
         return (0, float(price)) if isinstance(price, (int, float)) else None
+    if field == "otm":
+        price = prices.get(row.get("symbol", ""))
+        text = _fmt_otm(row, price)
+        if not text or text == "…":
+            return None
+        try:
+            return (0, float(text.split("/")[0].replace("%", "")))
+        except ValueError:
+            return None
     if field == "status":
         return (0, _LIVE_LEG_SORT.get(row.get("status", ""), 0))
     raw = str(row.get(field, "")).strip()
@@ -231,6 +242,42 @@ def _fmt_price(price) -> str:
         return "…"
 
 
+def _otm_pct(side: str, strike, price) -> float | None:
+    """Price-denominated OTM%: put (price−strike)/price, call (strike−price)/price.
+
+    Positive means out of the money; in the money is negative.
+    """
+    try:
+        k = float(strike)
+        px = float(price)
+    except (TypeError, ValueError):
+        return None
+    if px == 0:
+        return None
+    if side == "P":
+        return (px - k) / px * 100
+    if side == "C":
+        return (k - px) / px * 100
+    return None
+
+
+def _fmt_otm(row: dict, price) -> str:
+    """OTM % for a live option row; blank when the row has no option strike."""
+    side = row.get("_itm_side") or ""
+    raw = str(row.get("strike") or "").strip()
+    if not side or not raw or raw.startswith("—"):
+        return ""
+    if price is None:
+        return "…"
+    parts = []
+    for bit in raw.split("/"):
+        pct = _otm_pct(side, bit, price)
+        if pct is None:
+            return ""
+        parts.append(f"{pct:.1f}%")
+    return "/".join(parts)
+
+
 class _PriceWorker(QThread):
     """Fetch current underlying prices via yfinance off the UI thread."""
     done = pyqtSignal(int, dict)   # (generation, {symbol: price})
@@ -262,6 +309,7 @@ class PortfolioTab(QWidget):
         super().__init__()
         self._events, self._outcomes, self._account = [], {}, ""
         self._holdings: dict = {}   # newest statement's Equities snapshot
+        self._available_cash: float | None = None  # last sync's free cash for trades
         self._exposure   = {}     # last _annotate_tags_and_capital() result
         self._range_sel  = None   # None → all time; int → days back; "custom"
         self._range_from = None   # ISO date string when custom
@@ -286,7 +334,8 @@ class PortfolioTab(QWidget):
         path = events_path(acct)
         if path.exists():
             try:
-                events, outcomes, self._holdings = _load_account_file(path)
+                events, outcomes, self._holdings, self._available_cash = (
+                    _load_account_file(path))
                 return events, outcomes
             except Exception as e:
                 # An empty account would be saved over this on the next
@@ -298,15 +347,23 @@ class PortfolioTab(QWidget):
                     f"{backup.name}. The account is shown empty; importing a "
                     "full-history statement rebuilds it.")
         self._holdings = {}
+        self._available_cash = None
         return [], {}
 
     def _save_events(self):
-        write_json(events_path(self._account), {
+        payload = {
             "account":  self._account,
             "events":   self._events,
             "outcomes": {_outcome_key(k): v for k, v in self._outcomes.items()},
             "holdings": self._holdings,
-        })
+        }
+        if self._available_cash is not None:
+            payload["available_cash"] = self._available_cash
+        write_json(events_path(self._account), payload)
+
+    def available_cash(self) -> float | None:
+        """Free cash for new trades from the last broker sync, or None."""
+        return self._available_cash
 
     def load_account(self, acct: str):
         """Switch the active account: load its events and rebuild the table."""
@@ -315,6 +372,7 @@ class PortfolioTab(QWidget):
             self._events, self._outcomes = self._read_events(acct)
         else:
             self._events, self._outcomes, self._holdings = [], {}, {}
+            self._available_cash = None
         self._rebuild_options_table()
         self.account_changed.emit(self._account)
 
@@ -499,7 +557,8 @@ class PortfolioTab(QWidget):
                 events, outcomes, holdings = self._events, self._outcomes, self._holdings
             else:
                 try:
-                    events, outcomes, holdings = _load_account_file(events_path(acct))
+                    events, outcomes, holdings, _ = _load_account_file(
+                        events_path(acct))
                 except Exception:
                     skipped.append(acct)       # unreadable; the account view says why
                     continue
@@ -542,18 +601,7 @@ class PortfolioTab(QWidget):
         if generation != self._price_gen:
             return                                  # superseded by a newer fetch
         self._price_cache.update(prices)
-        if _OPT_FIELDS[self._opt_table.horizontalHeader().sortIndicatorSection()] == "market":
-            self._render_live()           # the order itself depends on the prices
-            return
-        for r in range(self._opt_table.rowCount()):
-            sym_it = self._opt_table.item(r, _O_SYM_COL)
-            if not sym_it:
-                continue
-            price = self._price_cache.get(sym_it.text().strip().upper())
-            mkt_it = self._opt_table.item(r, _O_MARKET_COL)
-            if mkt_it is not None:
-                mkt_it.setText(_fmt_price(price))
-        self._opt_table.resizeColumnToContents(_O_MARKET_COL)
+        self._render_live()
 
     # ── UI ────────────────────────────────────────────────────────────────────
 
@@ -639,6 +687,10 @@ class PortfolioTab(QWidget):
             if field == "market":
                 price = self._price_cache.get(d.get("symbol", ""))
                 item = self._make_item(_fmt_price(price), editable=False)
+                item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            elif field == "otm":
+                price = self._price_cache.get(d.get("symbol", ""))
+                item = self._make_item(_fmt_otm(d, price), editable=False)
                 item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             elif field == "status":
                 val = str(d.get(field, ""))
@@ -751,15 +803,14 @@ class PortfolioTab(QWidget):
                     continue
             holdings = {"asof": asof.strftime("%m/%d/%Y"), "equities": equities}
 
-        added_evs, upgraded, switched = self._merge_events(
+        added_evs, upgraded, _switched = self._merge_events(
             target, new_events, new_outcomes, holdings)
 
         opt_rows = self._opt_table.rowCount() + self._closed_table.rowCount()
-        note = f"Imported {added_evs} new event(s) → {opt_rows} cycle(s)."
+        note = (f"{self._account}: imported {added_evs} new event(s) → "
+                f"{opt_rows} cycle(s).")
         if upgraded:
             note += f" Upgraded {upgraded} stored event(s)."
-        if switched:
-            note = f"Switched to account {self._account}. " + note
         self.status_changed.emit(note)
         self.account_changed.emit(self._account)
         self.csv_imported.emit(path, self._account)
@@ -767,15 +818,23 @@ class PortfolioTab(QWidget):
     def import_sync_bundle(self, bundle: dict, *, source: str = "broker") -> str:
         """Merge one broker-sync bundle (Schwab or tastytrade); returns a status note."""
         target = bundle["label"]
-        added, upgraded, switched = self._merge_events(
+        added, upgraded, _switched = self._merge_events(
             target, bundle["events"], bundle["outcomes"], bundle.get("holdings"))
+        if "available_cash" in bundle:
+            cash = bundle["available_cash"]
+            try:
+                self._available_cash = (
+                    None if cash is None else float(cash))
+            except (TypeError, ValueError):
+                self._available_cash = None
+            self._save_events()
         opt_rows = self._opt_table.rowCount() + self._closed_table.rowCount()
-        note = (f"Synced {bundle.get('tx_count', 0)} {source} row(s) → "
+        note = (f"{target}: {bundle.get('tx_count', 0)} {source} row(s) → "
                 f"{added} new event(s), {opt_rows} cycle(s).")
         if upgraded:
             note += f" Upgraded {upgraded} stored event(s)."
-        if switched:
-            note = f"Switched to account {self._account}. " + note
+        if self._available_cash is not None:
+            note += f" Available cash ${self._available_cash:,.0f}."
         self.status_changed.emit(note)
         self.account_changed.emit(self._account)
         gains = bundle.get("gains") or {}
@@ -802,6 +861,7 @@ class PortfolioTab(QWidget):
         STOCKS_FILE.unlink(missing_ok=True)
         SUPERSEDED_FILE.unlink(missing_ok=True)
         self._events, self._outcomes, self._holdings = [], {}, {}
+        self._available_cash = None
         self._exposure = {}
         self._render_exposure()
 
@@ -1884,6 +1944,7 @@ def _long_option_row(c: dict) -> dict:
         "premium":    f"{premium:.2f}",
         "expiration": L["exp"] if status != "Sold" else (c["end_date"] or L["exp"]),
         "status":     status,
+        "_itm_side":  ("P" if L["type"] == "PUT" else "C") if live else "",
         "weeks_held": f"{days / 7:.1f}" if days >= 0 else "",
         "fees":       f"{fees:.2f}",
         "weekly_ror": ror,
@@ -2071,6 +2132,8 @@ def _cycle_to_row(c: dict, outcomes: dict[tuple, str]) -> dict:
         "premium":    f"{premium:.2f}",
         "expiration": exp_cell,
         "status":     status,
+        "_itm_side":  ("C" if status == "Holding" and exp_cell not in ("", "uncovered")
+                       else "P" if status == "Open" and strike_cell else ""),
         "weeks_held": weeks,
         "fees":       f"{fees:.2f}",
         "weekly_ror": ror,
@@ -2146,8 +2209,8 @@ def _blended_rows(rows: list[dict]) -> list[dict]:
 _LIVE_STATUSES = ("Open", "Holding")
 
 
-def _load_account_file(path: Path) -> tuple[list[dict], dict, dict]:
-    """(events, outcomes, holdings) from an account's events file.
+def _load_account_file(path: Path) -> tuple[list[dict], dict, dict, float | None]:
+    """(events, outcomes, holdings, available_cash) from an account's events file.
 
     Raises on a missing or unreadable file; the caller decides what that means.
     """
@@ -2155,7 +2218,12 @@ def _load_account_file(path: Path) -> tuple[list[dict], dict, dict]:
     outcomes = {_outcome_unkey(k): v for k, v in data.get("outcomes", {}).items()}
     events = data.get("events", [])
     _drop_split_roll_duplicates(events)
-    return events, outcomes, data.get("holdings", {})
+    cash = data.get("available_cash")
+    try:
+        available_cash = None if cash is None else float(cash)
+    except (TypeError, ValueError):
+        available_cash = None
+    return events, outcomes, data.get("holdings", {}), available_cash
 
 
 _EXPORT_HEADER = ["Symbol", "Qty", "Unit", "Strike", "Capital", "Pct of Book",

@@ -360,8 +360,8 @@ def fetch_account_bundle(client, number: str, account_hash: str,
         client, account_hash, start_date=start, end_date=end)
     events, outcomes = events_from_transactions(items)
     gains = gains_from_transactions(items)
-    holdings = holdings_from_equities(
-        schwab_client.equity_positions(client, account_hash))
+    snap = schwab_client.account_snapshot(client, account_hash)
+    holdings = holdings_from_equities(snap["equities"])
     return {
         "label": account_label(number),
         "number": number,
@@ -370,5 +370,6 @@ def fetch_account_bundle(client, number: str, account_hash: str,
         "outcomes": outcomes,
         "gains": gains,
         "holdings": holdings,
+        "available_cash": snap.get("available_cash"),
         "tx_count": len(items),
     }

@@ -349,6 +349,29 @@ def sync_start_date(existing_events: list[dict]) -> str | None:
     return (max(dates) - timedelta(days=14)).isoformat()
 
 
+def available_cash_from_balances(balances: dict) -> float | None:
+    """Cash free for new option trades from a tastytrade balances object.
+
+    Prefer ``derivative-buying-power`` (what you can open options with) —
+    ``available-trading-funds`` is often $0 on cash/margin LSO accounts that
+    still have plenty of BP. Fall back through cash-available / cash-balance.
+    """
+    if not balances:
+        return None
+    for key in (
+        "derivative-buying-power",
+        "available-trading-funds",
+        "cash-available-to-withdraw",
+        "cash-balance",
+    ):
+        if key in balances and balances[key] is not None and balances[key] != "":
+            try:
+                return float(str(balances[key]).replace(",", ""))
+            except (TypeError, ValueError):
+                continue
+    return None
+
+
 def fetch_account_bundle(client: tt.TastyClient, number: str, nickname: str,
                          existing_events: list[dict] | None = None
                          ) -> dict:
@@ -358,6 +381,7 @@ def fetch_account_bundle(client: tt.TastyClient, number: str, nickname: str,
     events, outcomes = events_from_transactions(items)
     gains = gains_from_transactions(items)
     holdings = holdings_from_positions(client.positions(number))
+    available_cash = available_cash_from_balances(client.balances(number))
     return {
         "label": account_label(number, nickname),
         "number": number,
@@ -366,5 +390,6 @@ def fetch_account_bundle(client: tt.TastyClient, number: str, nickname: str,
         "outcomes": outcomes,
         "gains": gains,
         "holdings": holdings,
+        "available_cash": available_cash,
         "tx_count": len(items),
     }

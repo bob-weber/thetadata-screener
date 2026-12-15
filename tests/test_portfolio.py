@@ -307,6 +307,25 @@ class Positions(_InTempDir):
         b = p._row_sort_key({"status": "Closed", "symbol": "X", "opened": "01/05/2027"})
         self.assertLess(a, b)
 
+    def test_otm_pct_is_price_denominated(self):
+        # MU 955 put at 746.80: (746.80-955)/746.80 = -27.9% (ITM).
+        self.assertAlmostEqual(p._otm_pct("P", 955, 746.80), -27.877, places=2)
+        self.assertEqual(p._fmt_otm({"_itm_side": "P", "strike": "955"}, 746.80),
+                         "-27.9%")
+        # INTC 50 put at 52.17 is OTM.
+        self.assertEqual(p._fmt_otm({"_itm_side": "P", "strike": "50"}, 52.17),
+                         "4.2%")
+        self.assertEqual(p._fmt_otm({"_itm_side": "C", "strike": "20/22"}, 21),
+                         "-4.8%/4.8%")
+        self.assertEqual(p._fmt_otm({"_itm_side": "", "strike": "50"}, 52.17), "")
+        self.assertEqual(p._fmt_otm({"_itm_side": "P", "strike": "50"}, None), "…")
+
+        opens = [r for r in self.rows if r["status"] == "Open"]
+        self.assertTrue(opens)
+        self.assertTrue(all(r.get("_itm_side") in ("P", "C") for r in opens))
+        blended = [r for r in self.rows if r["status"] == "Blended"]
+        self.assertTrue(all(not r.get("_itm_side") for r in blended))
+
     def test_grouped_sort_keeps_a_tickers_rows_together(self):
         live = [r for r in self.rows if r["status"] in ("Open", "Holding", "Blended")]
         for field in ("expiration", "capital", "premium", "symbol"):
@@ -696,10 +715,13 @@ class TastyImport(_InTempDir):
             "events": events, "outcomes": outcomes,
             "gains": gains_from_transactions(_TT_TXNS),
             "holdings": {"asof": "12/12/2026", "equities": {}},
+            "available_cash": 15139.87,
             "tx_count": len(_TT_TXNS),
         })
         self.assertIn("1 new event", note)
+        self.assertIn("Available cash $15,140", note)
         self.assertEqual(tab._account, "TT LSO")
+        self.assertAlmostEqual(tab.available_cash(), 15139.87)
         rows = p._reconstruct_wheels(tab._events, tab._outcomes, tab._holdings)
         put = next(r for r in rows if r["symbol"] == "MRVL")
         self.assertEqual(put["status"], "Expired")
@@ -710,19 +732,28 @@ class TastyImport(_InTempDir):
             "events": events, "outcomes": outcomes,
             "gains": gains_from_transactions(_TT_TXNS),
             "holdings": {"asof": "12/12/2026", "equities": {}},
+            "available_cash": 15139.87,
             "tx_count": len(_TT_TXNS),
         })
         self.assertIn("0 new event", note2)
 
-        # Client.transactions pages through the fake session.
+        # Client.transactions pages through the fake session; balances too.
         session = FakeTastySession(
             positions={"5WJ53303": []},
             transactions={"5WJ53303": _TT_TXNS},
+            balances={"5WJ53303": {
+                "available-trading-funds": "0.0",
+                "derivative-buying-power": "15139.87",
+                "cash-balance": "15139.87",
+            }},
             accounts=[{"account-number": "5WJ53303", "nickname": "LSO"}],
         )
         client = TastyClient(CREDS, session=session)
         got = client.transactions("5WJ53303")
         self.assertEqual(len(got), 3)
+        from gui.tasty_import import fetch_account_bundle
+        bundle = fetch_account_bundle(client, "5WJ53303", "LSO")
+        self.assertAlmostEqual(bundle["available_cash"], 15139.87)
 
 
 # Schwab API transaction shapes (Trader API transferItems).
@@ -824,13 +855,45 @@ class SchwabImport(_InTempDir):
             "events": events, "outcomes": outcomes,
             "gains": gains_from_transactions(_SCHWAB_TXNS),
             "holdings": {"asof": "12/12/2026", "equities": {}},
+            "available_cash": 6691.34,
             "tx_count": len(_SCHWAB_TXNS),
         }, source="Schwab")
         self.assertIn("1 new event", note)
+        self.assertIn("Available cash $6,691", note)
         self.assertEqual(tab._account, "54307060SCHW (LSO)")
+        self.assertAlmostEqual(tab.available_cash(), 6691.34)
         rows = p._reconstruct_wheels(tab._events, tab._outcomes, tab._holdings)
         put = next(r for r in rows if r["symbol"] == "MRVL")
         self.assertEqual(put["status"], "Expired")
+
+    def test_available_cash_field_priority(self):
+        from core.schwab_client import available_cash_from_balances
+        # Margin CSP BP beats generic availableFunds.
+        self.assertAlmostEqual(
+            available_cash_from_balances({
+                "buyingPowerNonMarginableTrade": 120725.68,
+                "availableFunds": 999999.0,
+                "cashBalance": 290725.68,
+            }),
+            120725.68)
+        # Cash account uses cashAvailableForTrading.
+        self.assertAlmostEqual(
+            available_cash_from_balances({
+                "cashAvailableForTrading": 6691.34,
+                "cashBalance": 209791.34,
+                "totalCash": 209791.34,
+            }),
+            6691.34)
+
+        from gui.tasty_import import available_cash_from_balances as tt_cash
+        # ATF can be 0 while derivative BP still has room for new puts.
+        self.assertAlmostEqual(
+            tt_cash({
+                "available-trading-funds": "0.0",
+                "derivative-buying-power": "15139.87",
+                "cash-balance": "15139.87",
+            }),
+            15139.87)
 
 
 if __name__ == "__main__":

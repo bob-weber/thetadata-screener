@@ -119,6 +119,10 @@ class TastyClient:
         return self._get(f"/accounts/{account_number}/positions"
                          ).get("data", {}).get("items", [])
 
+    def balances(self, account_number: str) -> dict:
+        """Current balance object (cash, buying power, NLV, …)."""
+        return self._get(f"/accounts/{account_number}/balances").get("data") or {}
+
     def transactions(self, account_number: str, *,
                      start_date: str | None = None,
                      end_date: str | None = None,

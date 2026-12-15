@@ -294,11 +294,8 @@ def transactions(client: Client, account_hash: str, *,
     return data if isinstance(data, list) else []
 
 
-def equity_positions(client: Client, account_hash: str) -> list[dict]:
-    """Equity holdings for one account: [{symbol, shares, price}, …]."""
-    data = _json(client.get_account(
-        account_hash, fields=[Client.Account.Fields.POSITIONS]))
-    sa = data.get("securitiesAccount") or data
+def _equities_from_account(sa: dict) -> list[dict]:
+    """[{symbol, shares, price}, …] from a get_account securitiesAccount."""
     out = []
     for p in sa.get("positions") or []:
         inst = p.get("instrument") or {}
@@ -312,6 +309,48 @@ def equity_positions(client: Client, account_hash: str) -> list[dict]:
         out.append({"symbol": inst.get("symbol", "").upper(),
                     "shares": shares, "price": price})
     return out
+
+
+def available_cash_from_balances(balances: dict) -> float | None:
+    """Cash free for new trades (CSPs / cash buys) from currentBalances.
+
+    Cash accounts expose ``cashAvailableForTrading``. Margin accounts use
+    ``buyingPowerNonMarginableTrade`` for cash-secured / non-marginable trades
+    — that is the figure TOS shows for CSP buying power, not the 2× margin BP.
+    """
+    if not balances:
+        return None
+    for key in (
+        "buyingPowerNonMarginableTrade",
+        "cashAvailableForTrading",
+        "availableFundsNonMarginableTrade",
+        "availableFunds",
+        "cashBalance",
+        "totalCash",
+    ):
+        if key in balances and balances[key] is not None:
+            try:
+                return float(balances[key])
+            except (TypeError, ValueError):
+                continue
+    return None
+
+
+def account_snapshot(client: Client, account_hash: str) -> dict:
+    """One get_account call → equities + available_cash for sync."""
+    data = _json(client.get_account(
+        account_hash, fields=[Client.Account.Fields.POSITIONS]))
+    sa = data.get("securitiesAccount") or data
+    bal = sa.get("currentBalances") or {}
+    return {
+        "equities": _equities_from_account(sa),
+        "available_cash": available_cash_from_balances(bal),
+    }
+
+
+def equity_positions(client: Client, account_hash: str) -> list[dict]:
+    """Equity holdings for one account: [{symbol, shares, price}, …]."""
+    return account_snapshot(client, account_hash)["equities"]
 
 
 # ── First-run login / smoke test ──────────────────────────────────────────────
