@@ -7,6 +7,7 @@ and keep running when one of them is down:
 
     src = open_sources("auto")            # or "schwab" / "tastytrade"
     held, positions = fetch_positions(src)
+    stocks, options = fetch_book(src)     # current book for positions.json
     quoted = fetch_quotes(src, ["MU"], [occ_symbol])
     source, found = find_put(src, "MU", 690.0, earliest_date)
     src.errors                            # {"schwab": ["login expired — ..."]}
@@ -25,6 +26,7 @@ Symbols are OCC (``ASTS  261120P00027000``), which both brokers use.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import sys
@@ -36,6 +38,7 @@ from core import schwab_client, tastytrade_client
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCHWAB_QUOTE_BATCH = 250            # same batch size the price screen uses
 SOURCE_MODES = ("auto", "schwab", "tastytrade")
+POSITIONS_FILE = Path("positions.json")
 
 # Schwab account names by the last 3 digits of the account number, as
 # schwab.com shows them ("...576"). Unlisted accounts are reported as "...NNN".
@@ -247,11 +250,28 @@ def sort_positions(options: list[dict]) -> None:
                                 o["expiry"], o["underlying"], o["strike"]))
 
 
-def fetch_schwab_positions(client) -> tuple[list[str], list[dict]]:
-    """Held stock tickers and short option positions across every Schwab account."""
+def sort_stocks(stocks: list[dict]) -> None:
+    rank = {n: i for i, n in enumerate(ACCOUNT_ORDER)}
+    stocks.sort(key=lambda s: (rank.get(s["account"], 99), s["account"],
+                               s["symbol"]))
+
+
+def _option_row(account: str, sym: str, underlying: str, qty: int,
+                source: str) -> dict:
+    und, expiry, cp, strike = parse_occ(sym)
+    return {
+        "account": account, "symbol": sym,
+        "underlying": underlying or und,
+        "type": cp, "strike": strike, "expiry": expiry,
+        "qty": qty, "source": source,
+    }
+
+
+def fetch_schwab_book(client) -> tuple[list[dict], list[dict]]:
+    """Current stock and equity-option positions across every Schwab account."""
     resp = client.get_accounts(fields=[client.Account.Fields.POSITIONS])
     resp.raise_for_status()
-    stocks: list[str] = []
+    stocks: list[dict] = []
     options: list[dict] = []
     for acct in resp.json():
         sa = acct.get("securitiesAccount", {})
@@ -260,25 +280,30 @@ def fetch_schwab_positions(client) -> tuple[list[str], list[dict]]:
         for p in sa.get("positions", []):
             inst = p.get("instrument", {})
             kind = inst.get("assetType")
-            if kind in ("EQUITY", "COLLECTIVE_INVESTMENT") and p.get("longQuantity", 0) > 0:
-                stocks.append(inst["symbol"])
-            elif kind == "OPTION" and p.get("shortQuantity", 0) > 0:
-                sym = inst["symbol"]
-                und, expiry, cp, strike = parse_occ(sym)
-                options.append({
-                    "account": name, "symbol": sym,
-                    "underlying": inst.get("underlyingSymbol") or und,
-                    "type": cp, "strike": strike, "expiry": expiry,
-                    "qty": -int(p["shortQuantity"]),
+            if kind in ("EQUITY", "COLLECTIVE_INVESTMENT"):
+                shares = float(p.get("longQuantity") or 0) - float(
+                    p.get("shortQuantity") or 0)
+                if abs(shares) < 1e-9:
+                    continue
+                stocks.append({
+                    "account": name, "symbol": inst["symbol"],
+                    "shares": shares, "source": "schwab",
                 })
-    sort_positions(options)
+            elif kind == "OPTION":
+                qty = int(p.get("longQuantity") or 0) - int(
+                    p.get("shortQuantity") or 0)
+                if not qty:
+                    continue
+                options.append(_option_row(
+                    name, inst["symbol"], inst.get("underlyingSymbol") or "",
+                    qty, "schwab"))
     return stocks, options
 
 
-def fetch_tasty_positions(tc) -> tuple[list[str], list[dict]]:
-    """Held stock tickers and short equity-option positions in every open
-    tastytrade account. Futures, futures options and crypto are skipped."""
-    stocks: list[str] = []
+def fetch_tasty_book(tc) -> tuple[list[dict], list[dict]]:
+    """Current stock and equity-option positions in every open tastytrade
+    account. Futures, futures options and crypto are skipped."""
+    stocks: list[dict] = []
     options: list[dict] = []
     for acct in tc.accounts():
         num = acct["number"]
@@ -289,40 +314,107 @@ def fetch_tasty_positions(tc) -> tuple[list[str], list[dict]]:
             direction = p.get("quantity-direction")
             if not qty:
                 continue
-            if kind == "Equity" and direction == "Long":
-                stocks.append(p["symbol"])
-            elif kind == "Equity Option" and direction == "Short":
+            signed = qty if direction == "Long" else -qty
+            if kind == "Equity":
+                stocks.append({
+                    "account": name, "symbol": p["symbol"],
+                    "shares": signed, "source": "tastytrade",
+                })
+            elif kind == "Equity Option":
                 sym = tastytrade_client.occ_symbol(p.get("symbol", ""))
                 if sym is None:
                     continue
-                und, expiry, cp, strike = parse_occ(sym)
-                options.append({
-                    "account": name, "symbol": sym,
-                    "underlying": p.get("underlying-symbol") or und,
-                    "type": cp, "strike": strike, "expiry": expiry,
-                    "qty": -int(qty),
-                })
+                options.append(_option_row(
+                    name, sym, p.get("underlying-symbol") or "",
+                    int(signed), "tastytrade"))
+    return stocks, options
+
+
+def fetch_schwab_positions(client) -> tuple[list[str], list[dict]]:
+    """Held stock tickers and short option positions across every Schwab account."""
+    stocks, options = fetch_schwab_book(client)
+    shorts = [o for o in options if o["qty"] < 0]
+    sort_positions(shorts)
+    return [s["symbol"] for s in stocks if s["shares"] > 0], shorts
+
+
+def fetch_tasty_positions(tc) -> tuple[list[str], list[dict]]:
+    """Held stock tickers and short equity-option positions in every open
+    tastytrade account. Futures, futures options and crypto are skipped."""
+    stocks, options = fetch_tasty_book(tc)
+    return ([s["symbol"] for s in stocks if s["shares"] > 0],
+            [o for o in options if o["qty"] < 0])
+
+
+def fetch_book(src: Sources) -> tuple[list[dict], list[dict]]:
+    """Current stocks and options from every live broker, Schwab accounts
+    first. A broker that fails is noted in src.errors and skipped."""
+    stocks: list[dict] = []
+    options: list[dict] = []
+    for name, fetch in (("schwab", fetch_schwab_book),
+                        ("tastytrade", fetch_tasty_book)):
+        client = getattr(src, name)
+        if client is None:
+            continue
+        try:
+            s, o = fetch(client)
+            stocks += s
+            options += o
+        except Exception as exc:
+            src.fail(name, "positions", exc)
+    sort_stocks(stocks)
+    sort_positions(options)
     return stocks, options
 
 
 def fetch_positions(src: Sources) -> tuple[list[str], list[dict]]:
     """Held stocks and short options from every live broker, sorted Schwab
     accounts first. A broker that fails is noted in src.errors and skipped."""
-    held: list[str] = []
-    positions: list[dict] = []
-    for name, fetch in (("schwab", fetch_schwab_positions),
-                        ("tastytrade", fetch_tasty_positions)):
-        client = getattr(src, name)
-        if client is None:
-            continue
-        try:
-            h, p = fetch(client)
-            held += h
-            positions += p
-        except Exception as exc:
-            src.fail(name, "positions", exc)
-    sort_positions(positions)
-    return held, positions
+    stocks, options = fetch_book(src)
+    held = [s["symbol"] for s in stocks if s["shares"] > 0]
+    shorts = [o for o in options if o["qty"] < 0]
+    return held, shorts
+
+
+def book_payload(stocks: list[dict], options: list[dict], *,
+                 source_mode: str, errors: dict | None = None) -> dict:
+    """JSON-ready positions.json body. Option expiries become ISO dates."""
+    out = {
+        "as_of": datetime.now(timezone.utc).isoformat(),
+        "source_mode": source_mode,
+        "stocks": stocks,
+        "options": [
+            {**o, "expiry": o["expiry"].isoformat()
+             if hasattr(o["expiry"], "isoformat") else o["expiry"]}
+            for o in options
+        ],
+    }
+    if errors:
+        out["source_errors"] = {n: "; ".join(m) if isinstance(m, list) else m
+                                for n, m in errors.items()}
+    return out
+
+
+def load_book(path: Path | str) -> tuple[list[dict], list[dict], dict]:
+    """Read positions.json → (stocks, options with expiry as date, raw dict)."""
+    data = json.loads(Path(path).read_text())
+    stocks = list(data.get("stocks") or [])
+    options = []
+    for o in data.get("options") or []:
+        row = dict(o)
+        exp = row.get("expiry")
+        if isinstance(exp, str):
+            row["expiry"] = date.fromisoformat(exp)
+        options.append(row)
+    return stocks, options, data
+
+
+def held_and_shorts(stocks: list[dict], options: list[dict]
+                    ) -> tuple[list[str], list[dict]]:
+    """Watch-list tickers' held stocks, plus short options for a roll check."""
+    held = [s["symbol"] for s in stocks if float(s.get("shares") or 0) > 0]
+    shorts = [o for o in options if int(o.get("qty") or 0) < 0]
+    return held, shorts
 
 
 # ── Option contracts ───────────────────────────────────────────────────────────

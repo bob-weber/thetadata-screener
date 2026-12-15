@@ -7,8 +7,11 @@ and date window, so the next-weekly fallback is tested as Schwab would answer
 it. Importing quotes_snapshot does not change the working directory (only
 main() does), so this file leaves the other tests' temp directories alone.
 """
+import json
+import tempfile
 import unittest
 from datetime import date, timedelta
+from pathlib import Path
 
 import quotes_snapshot as qs
 from core import brokers
@@ -183,6 +186,25 @@ class AddRollTargets(unittest.TestCase):
         self.assertEqual(rows[0]["roll_target"], rows[2]["roll_target"])
         self.assertEqual(rows[0]["roll_target"]["credit_est"], 0.2)     # 3.60 - 3.40
         self.assertNotIn("roll_target", rows[3])
+
+
+class PositionsFile(unittest.TestCase):
+    def test_file_shorts_are_ready_for_a_roll_check(self):
+        payload = brokers.book_payload(
+            [{"account": "LSO", "symbol": "X", "shares": 100.0, "source": "schwab"}],
+            [{"account": "LSO", "symbol": f"X     {FRI:%y%m%d}P00050000",
+              "underlying": "X", "type": "P", "strike": 50.0, "expiry": FRI,
+              "qty": -1, "source": "schwab"}],
+            source_mode="auto")
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "positions.json"
+            path.write_text(json.dumps(payload))
+            stocks, options, raw = brokers.load_book(path)
+        held, shorts = brokers.held_and_shorts(stocks, options)
+        self.assertEqual(held, ["X"])
+        self.assertEqual(shorts[0]["expiry"], FRI)
+        self.assertEqual(shorts[0]["account"], "LSO")
+        self.assertEqual(raw["as_of"], payload["as_of"])
 
 
 class RollTargetFallback(unittest.TestCase):

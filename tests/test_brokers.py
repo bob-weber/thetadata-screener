@@ -4,6 +4,7 @@ Run:  gui-env/bin/python -m unittest discover tests
 
 No network: Schwab and tastytrade are the stubs in tests/fakes.py.
 """
+import json
 import tempfile
 import unittest
 from datetime import date
@@ -34,7 +35,7 @@ class TastyPositions(unittest.TestCase):
         self.assertEqual(options, [{
             "account": "TT ...345", "symbol": "ASTS  261120P00027000",
             "underlying": "ASTS", "type": "P", "strike": 27.0,
-            "expiry": date(2026, 11, 20), "qty": -2}])
+            "expiry": date(2026, 11, 20), "qty": -2, "source": "tastytrade"}])
         self.assertEqual(len(sess.posts), 1)             # one token per run
         self.assertEqual(sess.posts[0][1]["grant_type"], "refresh_token")
 
@@ -49,6 +50,21 @@ class TastyPositions(unittest.TestCase):
         _, options = brokers.fetch_tasty_positions(tt.TastyClient(CREDS, sess))
         self.assertEqual([o["account"] for o in options], ["TT LSO", "TT ...329"])
         self.assertFalse(any("5WX00111" in url for url, _ in sess.gets))
+
+    def test_book_keeps_long_options_and_share_counts(self):
+        sess = FakeTastySession({"5WX12345": [
+            {"symbol": "ASTS  261120P00027000", "instrument-type": "Equity Option",
+             "underlying-symbol": "ASTS", "quantity": "2", "quantity-direction": "Short"},
+            {"symbol": "SOFI  261218P00015500", "instrument-type": "Equity Option",
+             "underlying-symbol": "SOFI", "quantity": 1, "quantity-direction": "Long"},
+            {"symbol": "MU", "instrument-type": "Equity",
+             "underlying-symbol": "MU", "quantity": "100", "quantity-direction": "Long"},
+        ]}, accounts=[{"account-number": "5WX12345", "nickname": "LSO"}])
+        stocks, options = brokers.fetch_tasty_book(tt.TastyClient(CREDS, sess))
+        self.assertEqual(stocks, [{"account": "TT LSO", "symbol": "MU",
+                                   "shares": 100.0, "source": "tastytrade"}])
+        self.assertEqual([(o["underlying"], o["qty"]) for o in options],
+                         [("ASTS", -2), ("SOFI", 1)])
 
     def test_unpadded_symbol_is_normalised_to_occ(self):
         self.assertEqual(tt.occ_symbol("F 261218C00012000"), "F     261218C00012000")
@@ -218,6 +234,33 @@ class TastyChainRows(unittest.TestCase):
         # 15 is under 0.40×50, 70 over 1.15×50; the X1 adjusted contract and
         # the March expiry (past to_date) are skipped.
         self.assertEqual(sorted(quoted), [f"X     {self.EXP:%y%m%d}P{k:05d}000" for k in (45, 50)])
+
+
+class PositionsFile(unittest.TestCase):
+    def test_roundtrip_keeps_expiry_as_date(self):
+        stocks = [{"account": "LSO", "symbol": "MU", "shares": 100.0,
+                   "source": "schwab"}]
+        options = [{
+            "account": "LSO", "symbol": "MU    261218P00090000",
+            "underlying": "MU", "type": "P", "strike": 90.0,
+            "expiry": date(2026, 12, 18), "qty": -2, "source": "schwab",
+        }, {
+            "account": "TT LSO", "symbol": "SOFI  261218P00015500",
+            "underlying": "SOFI", "type": "P", "strike": 15.5,
+            "expiry": date(2026, 12, 18), "qty": 1, "source": "tastytrade",
+        }]
+        payload = brokers.book_payload(stocks, options, source_mode="auto")
+        self.assertEqual(payload["options"][0]["expiry"], "2026-12-18")
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "positions.json"
+            path.write_text(json.dumps(payload))
+            got_s, got_o, raw = brokers.load_book(path)
+        self.assertEqual(got_s, stocks)
+        self.assertEqual(got_o[0]["expiry"], date(2026, 12, 18))
+        held, shorts = brokers.held_and_shorts(got_s, got_o)
+        self.assertEqual(held, ["MU"])
+        self.assertEqual([o["underlying"] for o in shorts], ["MU"])
+        self.assertEqual(raw["source_mode"], "auto")
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
 """tastytrade API client — positions, quotes and option-chain listings.
 
-``quotes_snapshot.py`` uses this to list tastytrade positions next to Schwab's,
+``lso_position_sync.py`` uses this to list tastytrade positions next to Schwab's,
 and as the second quote source: whatever Schwab can't price (or everything,
 when Schwab is down) is quoted here. tastytrade option symbols are in the same
 OCC format (``ASTS  261120P00027000``) that Schwab uses, so a symbol from

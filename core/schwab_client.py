@@ -13,7 +13,7 @@ Credentials live in ``SCHWAB_CREDS_FILE`` (gitignored), as key=value lines:
     app_secret=YOUR_APP_SECRET
     callback_url=https://127.0.0.1   # optional; this is the default
 
-The token has account access as well as market data (quotes_snapshot.py reads
+The token has account access as well as market data (lso_position_sync.py reads
 positions through the Accounts API), so it is not read-only by construction:
 nothing here places, replaces or cancels orders, and nothing should.
 """
