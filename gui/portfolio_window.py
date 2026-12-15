@@ -262,7 +262,7 @@ returns nothing, Total P&amp;L will equal Realized.</li>
 class PortfolioWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Portfolio Tracker")
+        self.setWindowTitle("LSO Returns")
         self.resize(1100, 780)
 
         account_store.migrate_legacy()
