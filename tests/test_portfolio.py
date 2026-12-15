@@ -4,7 +4,7 @@ Run:  gui-env/bin/python -m unittest discover tests
 
 Everything runs on a made-up TOS statement written to a temporary directory,
 which is also the working directory for the duration — the account files the
-app reads and writes are resolved relative to it, so the real ones are never
+app reads and writes live under data/ relative to it, so the real ones are never
 touched. Each case here is a bug that shipped once.
 """
 import csv
@@ -522,7 +522,7 @@ class Storage(_InTempDir):
         QMessageBox.warning = staticmethod(lambda *a, **k: None)
         tab = p.PortfolioTab()
         tab._read_events(ACCT)
-        kept = list(Path(self.tmp).glob(path.name + ".unreadable-*"))
+        kept = list(path.parent.glob(path.name + ".unreadable-*"))
         self.assertEqual(len(kept), 1)
         self.assertEqual(kept[0].read_text(), '{"events": [ truncated')
 
@@ -539,7 +539,8 @@ class Storage(_InTempDir):
         a._LEGACY_EVENTS.write_text('{"events": [1]}')
         a.migrate_legacy()
         self.assertFalse(a._LEGACY_EVENTS.exists())
-        self.assertEqual(len(list(Path(self.tmp).glob("my_option_events.json.migrated-*"))), 1)
+        self.assertEqual(len(list(a._LEGACY_EVENTS.parent.glob(
+            "my_option_events.json.migrated-*"))), 1)
 
 
 class OvernightPosting(_InTempDir):

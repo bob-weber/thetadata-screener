@@ -1,5 +1,5 @@
 # Schwab Market Data API credentials (read-only).
-# Copy this file to `schwab_creds.txt` (gitignored) and fill in your values
+# Copy this file to `creds/schwab_creds.txt` (gitignored) and fill in your values
 # from the app on developer.schwab.com. Do NOT commit the real file.
 
 app_key=YOUR_APP_KEY

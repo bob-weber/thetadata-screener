@@ -10,6 +10,8 @@ from pathlib import Path
 import pandas as pd
 import numpy as np
 
+from core.paths import prepare
+
 
 def _us_market_holidays(year: int) -> dict[date, str]:
     """Return NYSE/Nasdaq market holidays for the given year, date → name."""
@@ -108,8 +110,8 @@ def _current_trade_date() -> date:
 
 SEC_TICKERS_URL = "https://www.sec.gov/files/company_tickers_exchange.json"
 VALID_EXCHANGES  = {"NYSE", "Nasdaq", "NYSE MKT"}
-UNIVERSE_FILE    = "universe.json"           # persisted scan universe; refreshed on demand
-DROPPED_FILE     = "universe_dropped.json"   # diagnostic: EDGAR names Schwab didn't price
+UNIVERSE_FILE    = "data/universe.json"           # persisted scan universe; refreshed on demand
+DROPPED_FILE     = "data/universe_dropped.json"   # diagnostic: EDGAR names Schwab didn't price
 
 # Per-symbol Schwab fetches (Pass 2 history, option chains) run concurrently
 # behind a self-tuning rate limiter (no GUI knob). Start conservatively below
@@ -713,7 +715,7 @@ def _record_dropped(dropped: list[str], on_log=None,
 
     kinds = Counter(kind_of(s) for s in dropped)
     class_shares = sorted(s for s in dropped if kind_of(s) == "class_share")
-    Path(dropped_file).write_text(json.dumps({
+    prepare(dropped_file).write_text(json.dumps({
         "updated":      date.today().isoformat(),
         "count":        len(dropped),
         "by_kind":      dict(kinds),
@@ -781,7 +783,7 @@ def build_universe(on_log=None, on_progress=None,
         "count":   len(symbols),
         "symbols": symbols,
     }
-    Path(universe_file).write_text(json.dumps(data, indent=2))
+    prepare(universe_file).write_text(json.dumps(data, indent=2))
     # Drop the weekly-options flags so they get recomputed against the new
     # universe on the next options scan (listings change rarely, but a universe
     # rebuild is the natural point to refresh them).
@@ -792,7 +794,7 @@ def build_universe(on_log=None, on_progress=None,
     # until tomorrow. These are the default filenames the passes write.
     # The per-symbol history store is deliberately kept: those closes are still
     # good, and refetching them costs a request each.
-    for stale_cache in ("price_screen_cache.json", "tech_candidates_cache.json"):
+    for stale_cache in ("data/price_screen_cache.json", "data/tech_candidates_cache.json"):
         Path(stale_cache).unlink(missing_ok=True)
     if on_log:
         on_log(f"Universe saved: {len(symbols)} tickers → {universe_file}")
@@ -816,7 +818,7 @@ def load_universe(universe_file: str | Path = UNIVERSE_FILE) -> list[str] | None
 # live quote stands in for it). Symbols already current are skipped on the next
 # scan; stale ones are fully refetched, which also self-heals split/dividend
 # re-adjustments. Keyed per symbol, so it survives price-range/threshold changes.
-HISTORY_STORE_FILE = "history_store_cache.json"
+HISTORY_STORE_FILE = "data/history_store_cache.json"
 
 # Calendar days of daily history fetched for Pass 2 (~124 trading bars). The
 # indicators need very different amounts: BB% and HV are windowed, so 20 bars fully
@@ -845,10 +847,10 @@ def _load_history_store(path: str | Path = HISTORY_STORE_FILE) -> dict:
 
 
 def _save_history_store(store: dict, path: str | Path = HISTORY_STORE_FILE) -> None:
-    Path(path).write_text(json.dumps(store))
+    prepare(path).write_text(json.dumps(store))
 
 
-WEEKLIES_CACHE_FILE = "weeklies_cache.json"
+WEEKLIES_CACHE_FILE = "data/weeklies_cache.json"
 
 
 def _load_weeklies_cache(path: str | Path = WEEKLIES_CACHE_FILE) -> dict[str, bool]:
@@ -869,7 +871,7 @@ def _load_weeklies_cache(path: str | Path = WEEKLIES_CACHE_FILE) -> dict[str, bo
 
 
 def _save_weeklies_cache(flags: dict[str, bool], path: str | Path = WEEKLIES_CACHE_FILE) -> None:
-    Path(path).write_text(json.dumps(flags))
+    prepare(path).write_text(json.dumps(flags))
 
 
 # ── Implied volatility: expected move (σ) and a self-calibrating IV-percentile store ─
@@ -924,7 +926,7 @@ def _atm_iv(chain: pd.DataFrame, stock_price: float) -> float | None:
     return _clean_iv(df.loc[idx, "iv"])
 
 
-IV_HISTORY_FILE = "iv_history_cache.json"
+IV_HISTORY_FILE = "data/iv_history_cache.json"
 _IV_HISTORY_DAYS = 365          # trailing window for the IV percentile
 _IV_PCTILE_MIN_OBS = 5          # below this the percentile is too thin to trust
 
@@ -942,7 +944,7 @@ def _load_iv_store(path: str | Path = IV_HISTORY_FILE) -> dict:
 
 
 def _save_iv_store(store: dict, path: str | Path = IV_HISTORY_FILE) -> None:
-    Path(path).write_text(json.dumps(store))
+    prepare(path).write_text(json.dumps(store))
 
 
 def _record_iv(store: dict, symbol: str, iv_pct: float, ref: date) -> None:
@@ -1141,12 +1143,12 @@ def run_price_screen(
     on_found=None,
     stop_flag=None,
     watchlist_file: str | Path | None = None,
-    price_cache_file: str | Path = "price_screen_cache.json",
+    price_cache_file: str | Path = "data/price_screen_cache.json",
     use_cache: bool = True,
 ) -> list[dict]:
     """Pass 1 — screen the symbol universe down to those inside the price range.
 
-    Writes ``price_screen_cache.json`` and returns ``[{"symbol", "price"}, …]``.
+    Writes ``data/price_screen_cache.json`` and returns ``[{"symbol", "price"}, …]``.
     This is the slow, rarely-changing pass; the GUI drives it from its own button.
     ``on_found(rows)`` is called with each batch's newly qualified rows so the GUI
     can populate the list as the scan runs.
@@ -1263,7 +1265,7 @@ def run_price_screen(
             on_log(f"Price screen incomplete ({failed_batches} batch(es) failed) — "
                    "not cached; re-run to fill the gap.")
     else:
-        price_path.write_text(json.dumps({
+        prepare(price_path).write_text(json.dumps({
             **price_key,
             "scanned_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
             "qualified":  price_qualified,
@@ -1338,12 +1340,12 @@ def run_technical_filter(
     on_found=None,
     stop_flag=None,
     history_store_file: str | Path = HISTORY_STORE_FILE,
-    candidates_cache_file: str | Path = "tech_candidates_cache.json",
+    candidates_cache_file: str | Path = "data/tech_candidates_cache.json",
     use_cache: bool = True,
 ) -> list[dict]:
     """Pass 2 — get daily history for the price-qualified list and apply RSI/BB%.
 
-    Writes ``tech_candidates_cache.json`` and returns
+    Writes ``data/tech_candidates_cache.json`` and returns
     ``[{"symbol", "price", "rsi", "bb_pct"}, …]``. Takes the price-screened list
     (from :func:`run_price_screen`) as input so it can be re-run on its own.
     ``on_found(rows)`` is called with each candidate as it's evaluated so the GUI
@@ -1585,7 +1587,7 @@ def run_technical_filter(
         on_log(f"Technical filter done — {n_pass} of {len(tech_candidates)} "
                f"symbols met the RSI / BB% thresholds.")
 
-    Path(candidates_cache_file).write_text(json.dumps({
+    prepare(candidates_cache_file).write_text(json.dumps({
         **full_key,
         "scanned_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
         "candidates": tech_candidates,
@@ -1599,9 +1601,9 @@ def run_stock_filter(
     on_pass1_progress=None,
     on_pass2_progress=None,
     stop_flag=None,
-    price_cache_file: str | Path   = "price_screen_cache.json",
+    price_cache_file: str | Path   = "data/price_screen_cache.json",
     history_store_file: str | Path = HISTORY_STORE_FILE,
-    candidates_cache_file: str | Path = "tech_candidates_cache.json",
+    candidates_cache_file: str | Path = "data/tech_candidates_cache.json",
     watchlist_file: str | Path | None = None,
     skip_candidates_cache: bool = False,
 ) -> list[dict]:

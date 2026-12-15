@@ -28,8 +28,10 @@ from pathlib import Path
 from schwab import auth
 from schwab.client import Client
 
-SCHWAB_CREDS_FILE = Path("schwab_creds.txt")
-SCHWAB_TOKEN_FILE = Path("schwab_token.json")
+from core.paths import creds_file, ensure_dirs
+
+SCHWAB_CREDS_FILE = creds_file("schwab_creds.txt")
+SCHWAB_TOKEN_FILE = creds_file("schwab_token.json")
 DEFAULT_CALLBACK  = "https://127.0.0.1"
 
 
@@ -39,10 +41,8 @@ def load_credentials(path: Path = SCHWAB_CREDS_FILE) -> dict:
     """Read app_key / app_secret / callback_url from the gitignored creds file."""
     if not path.exists():
         raise FileNotFoundError(
-            f"{path} not found. Create it with:\n"
-            "  app_key=YOUR_APP_KEY\n"
-            "  app_secret=YOUR_APP_SECRET\n"
-            "  callback_url=https://127.0.0.1"
+            f"{path} not found. Copy schwab_creds.txt.example to creds/schwab_creds.txt "
+            "and fill in app_key and app_secret."
         )
     creds: dict[str, str] = {}
     for line in path.read_text().splitlines():
@@ -78,7 +78,8 @@ def _write_token_file(token: dict, *args, **kwargs) -> None:
                 inner["refresh_token"] = prev_rt
         except Exception:
             pass
-    tmp = f"{SCHWAB_TOKEN_FILE}.tmp"
+    ensure_dirs()
+    tmp = SCHWAB_TOKEN_FILE.with_name(SCHWAB_TOKEN_FILE.name + ".tmp")
     with open(tmp, "w") as f:
         json.dump(token, f)
     os.replace(tmp, SCHWAB_TOKEN_FILE)
@@ -357,6 +358,8 @@ def equity_positions(client: Client, account_hash: str) -> list[dict]:
 
 if __name__ == "__main__":
     import sys
+    from core.paths import chdir_repo
+    chdir_repo()
 
     cmd = sys.argv[1] if len(sys.argv) > 1 else "login"
     # `login` always forces a fresh browser auth (overwriting any stale token);

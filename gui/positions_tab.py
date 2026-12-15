@@ -21,9 +21,9 @@ from .filedialogs import open_path, save_path
 from .account_store import DEFAULT_ACCT, events_path, keep_unreadable, safe_token, write_json
 from .sharebook import ShareBook
 
-POSITIONS_FILE   = Path("my_option_positions.json")     # legacy cache, rebuilt from events
-STOCKS_FILE      = Path("my_stock_positions.json")       # legacy cache, rebuilt from events
-SUPERSEDED_FILE  = Path("my_option_superseded.json")     # legacy (pre-lifecycle), cleaned up
+POSITIONS_FILE   = Path("data/my_option_positions.json")     # legacy cache, rebuilt from events
+STOCKS_FILE      = Path("data/my_stock_positions.json")       # legacy cache, rebuilt from events
+SUPERSEDED_FILE  = Path("data/my_option_superseded.json")     # legacy (pre-lifecycle), cleaned up
 
 # ── Options column layout ──────────────────────────────────────────────────────
 # (field, header, kind)   kind: "edit" = stored & editable, "calc" = computed,

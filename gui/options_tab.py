@@ -20,9 +20,9 @@ from .sizing import elastic
 from .collapsible import CollapsibleGroupBox
 from .workers import OptionsWorker
 
-REJECT_FILE      = Path("reject_list.txt")
-CANDIDATES_CACHE = Path("tech_candidates_cache.json")
-OPTIONS_CACHE    = Path("options_results_cache.json")
+REJECT_FILE      = Path("data/reject_list.txt")
+CANDIDATES_CACHE = Path("data/tech_candidates_cache.json")
+OPTIONS_CACHE    = Path("data/options_results_cache.json")
 
 _COLS    = ["symbol", "expiration", "dte", "strike", "otm_pct", "premium_pct",
             "bb_pct", "strike_bb_pct", "rsi", "iv", "iv_hv", "cushion_sigma",
@@ -219,7 +219,8 @@ class OptionsScannerTab(QWidget):
             self._reject_edit.setPlainText(REJECT_FILE.read_text())
 
     def _save_reject(self):
-        REJECT_FILE.write_text(self._reject_edit.toPlainText())
+        from core.paths import prepare
+        prepare(REJECT_FILE).write_text(self._reject_edit.toPlainText())
 
     def _flush_saves(self):
         """Write out any edits still waiting on a debounce timer (e.g. on quit)."""

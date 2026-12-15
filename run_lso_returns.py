@@ -10,6 +10,8 @@ from gui.portfolio_window import PortfolioWindow
 
 
 def main():
+    from core.paths import chdir_repo
+    chdir_repo()
     app = QApplication(sys.argv)
     # Wayland/GNOME matches the running window to an installed .desktop file by
     # app_id (= this name); without it the dock shows a generic fallback icon.

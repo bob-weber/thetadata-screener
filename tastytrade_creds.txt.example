@@ -1,5 +1,5 @@
 # tastytrade API credentials (personal OAuth grant, read scope only).
-# Copy this file to `tastytrade_creds.txt` (gitignored) and fill in your values
+# Copy this file to `creds/tastytrade_creds.txt` (gitignored) and fill in your values
 # from developer.tastytrade.com. Do NOT commit the real file.
 #
 # On developer.tastytrade.com: create an OAuth client (scope: read only — not

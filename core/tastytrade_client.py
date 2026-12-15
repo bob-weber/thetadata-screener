@@ -37,7 +37,9 @@ from pathlib import Path
 
 import requests
 
-TASTY_CREDS_FILE = Path("tastytrade_creds.txt")
+from core.paths import creds_file
+
+TASTY_CREDS_FILE = creds_file("tastytrade_creds.txt")
 PROD_URL = "https://api.tastyworks.com"
 SANDBOX_URL = "https://api.cert.tastyworks.com"
 USER_AGENT = "lso-tools/1.0"
@@ -54,7 +56,7 @@ def load_credentials(path: Path = TASTY_CREDS_FILE) -> dict:
     """Read client_secret / refresh_token (and optional sandbox) from the creds file."""
     if not path.exists():
         raise FileNotFoundError(
-            f"{path} not found. Copy tastytrade_creds.txt.example to it and "
+            f"{path} not found. Copy tastytrade_creds.txt.example to creds/tastytrade_creds.txt and "
             "fill in client_secret and refresh_token.")
     creds: dict[str, str] = {}
     for line in path.read_text().splitlines():
@@ -204,6 +206,8 @@ def occ_symbol(sym: str) -> str | None:
 
 if __name__ == "__main__":
     import sys
+    from core.paths import chdir_repo
+    chdir_repo()
     try:
         client = get_client()
     except (FileNotFoundError, ValueError) as exc:

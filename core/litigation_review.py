@@ -29,7 +29,7 @@ from core.lso_analyzer import (LITIGATION_FILE, _LITIGATION_REVIEW_DAYS,
                                _litigation_state, _money_value, load_litigation)
 
 SEC_TICKERS_URL = "https://www.sec.gov/files/company_tickers_exchange.json"
-CIK_CACHE_FILE  = "edgar_cik_cache.json"     # matches *_cache.json in .gitignore
+CIK_CACHE_FILE  = "data/edgar_cik_cache.json"     # matches *_cache.json in .gitignore
 
 # SEC asks for a contact address and caps traffic at 10 requests/second.
 _UA         = {"User-Agent": "lso-tools/1.0 contact@example.com"}
@@ -289,7 +289,8 @@ def load_cik_map(cache_file: str | Path = CIK_CACHE_FILE) -> dict[str, int]:
     ti, ci = fields.index("ticker"), fields.index("cik")
     out = {str(r[ti]).strip().upper(): int(r[ci]) for r in rows if r[ti]}
     try:
-        p.write_text(json.dumps(out))
+        from core.paths import prepare
+        prepare(p).write_text(json.dumps(out))
     except Exception:
         pass
     return out

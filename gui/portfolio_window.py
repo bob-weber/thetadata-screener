@@ -121,8 +121,8 @@ you tick. Schwab's API only covers the last ~60 days (re-sync regularly, or
 keep an older TOS CSV import as the base). tastytrade accounts are labelled
 <code>TT &lt;nickname&gt;</code>; Schwab labels look like
 <code>54307060SCHW (LSO)</code>. Parsed events are merged (de-duplicated) into
-<code>my_option_events_&lt;acct&gt;.json</code> and
-<code>gains_history_&lt;acct&gt;.json</code>.</p>
+<code>data/my_option_events_&lt;acct&gt;.json</code> and
+<code>data/gains_history_&lt;acct&gt;.json</code>.</p>
 
 <p><b>Multiple accounts.</b> Each statement is routed to its own account's files
 by the account number in the statement header, so several accounts accumulate

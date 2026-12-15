@@ -2,8 +2,8 @@
 
 Each brokerage account keeps its own pair of JSON files:
 
-    my_option_events_<acct>.json   — wheel-cycle cash events (Positions tab)
-    gains_history_<acct>.json      — deposits / balances / trades (P&L + Weekly RoR)
+    data/my_option_events_<acct>.json   — wheel-cycle cash events (Positions tab)
+    data/gains_history_<acct>.json      — deposits / balances / trades (P&L + Weekly RoR)
 
 ``<acct>`` is the TOS account number, sanitised for the filesystem. Several
 accounts can therefore coexist side by side; importing a statement routes to its
@@ -20,16 +20,18 @@ import shutil
 from datetime import datetime
 from pathlib import Path
 
+from core.paths import DATA_DIR, data_file, ensure_dirs
+
 _EVENTS_PREFIX = "my_option_events_"
 _GAINS_PREFIX  = "gains_history_"
 _SUFFIX        = ".json"
 
 # Pre-existing single-account files, migrated into per-account buckets once.
-_LEGACY_EVENTS = Path("my_option_events.json")
-_LEGACY_GAINS  = Path("gains_history.json")
-_LEGACY_CACHES = (Path("my_option_positions.json"),
-                  Path("my_stock_positions.json"),
-                  Path("my_option_superseded.json"))
+_LEGACY_EVENTS = data_file("my_option_events.json")
+_LEGACY_GAINS  = data_file("gains_history.json")
+_LEGACY_CACHES = (data_file("my_option_positions.json"),
+                  data_file("my_stock_positions.json"),
+                  data_file("my_option_superseded.json"))
 
 _UNSAFE = re.compile(r"[^A-Za-z0-9._-]")
 DEFAULT_ACCT = "default"
@@ -41,11 +43,13 @@ def safe_token(acct: str) -> str:
 
 
 def events_path(acct: str) -> Path:
-    return Path(f"{_EVENTS_PREFIX}{safe_token(acct)}{_SUFFIX}")
+    ensure_dirs()
+    return data_file(f"{_EVENTS_PREFIX}{safe_token(acct)}{_SUFFIX}")
 
 
 def gains_path(acct: str) -> Path:
-    return Path(f"{_GAINS_PREFIX}{safe_token(acct)}{_SUFFIX}")
+    ensure_dirs()
+    return data_file(f"{_GAINS_PREFIX}{safe_token(acct)}{_SUFFIX}")
 
 
 def _account_in(p: Path) -> str:
@@ -59,7 +63,8 @@ def _account_in(p: Path) -> str:
 
 def list_accounts() -> list[str]:
     """All known account ids, most-recently-used first."""
-    paths = sorted(Path(".").glob(f"{_EVENTS_PREFIX}*{_SUFFIX}"),
+    ensure_dirs()
+    paths = sorted(DATA_DIR.glob(f"{_EVENTS_PREFIX}*{_SUFFIX}"),
                    key=lambda p: p.stat().st_mtime, reverse=True)
     out, seen = [], set()
     for p in paths:
@@ -78,6 +83,7 @@ def write_json(path: Path, data) -> None:
     then loads as an empty account — and the next import overwrites it. Writing
     beside it and swapping it in leaves the old file whole on any failure.
     """
+    path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(json.dumps(data, indent=2))
     os.replace(tmp, path)
@@ -97,6 +103,8 @@ def _set_aside(path: Path) -> None:
 
 def migrate_legacy() -> None:
     """Move pre-existing single-account files into per-account buckets (once)."""
+    from core.paths import migrate_layout
+    migrate_layout()
     if not _LEGACY_EVENTS.exists():
         return
     try:

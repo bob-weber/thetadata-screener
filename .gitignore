@@ -1,13 +1,15 @@
 # Credentials — never commit
+creds/
 schwab_creds.txt
 schwab_token.json
 tastytrade_creds.txt
 
-# Scan cache files (regenerated on each run)
+# Working data (account history, caches, ticker lists, snapshots)
+data/
+
+# Leftover root names, if a migrate hasn't run yet
 *_cache.json
 options_results_cache.json
-
-# User data files (personal positions / ticker lists)
 my_option_positions.json
 my_stock_positions.json
 my_option_superseded.json
@@ -20,6 +22,9 @@ favorites.txt
 gains_history.json
 gains_history_*.json
 quotes_snapshot.json
+positions.json
+universe.json
+universe_dropped.json
 
 # Logs
 *.log
@@ -38,5 +43,3 @@ __pycache__/
 # Editor / OS
 .DS_Store
 *.swp
-universe.json
-universe_dropped.json

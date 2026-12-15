@@ -9,7 +9,7 @@ from core.screener import otm_pct as screener_otm_pct
 from . import data_source
 from .account_store import write_json
 
-OPTIONS_RESULTS_CACHE = "options_results_cache.json"
+OPTIONS_RESULTS_CACHE = "data/options_results_cache.json"
 _OPT_CACHE_KEYS = ["date", "expiration_date", "right", "side",
                    "premium_pct_min", "premium_pct_max"]
 
@@ -144,7 +144,7 @@ class OptionsWorker(QThread):
         return key
 
     def _load_scanner_candidates(self) -> list[dict] | None:
-        cand_path = Path("tech_candidates_cache.json")
+        cand_path = Path("data/tech_candidates_cache.json")
         if not cand_path.exists():
             self.error.emit("No stock scan results found — run the Stock Scanner first.")
             return None
@@ -280,7 +280,7 @@ class LsoWorker(QThread):
         price_lookup: dict[str, float] = {}
         tech_lookup:  dict[str, dict]  = {}
         try:
-            cand_data = json.loads(Path("tech_candidates_cache.json").read_text())
+            cand_data = json.loads(Path("data/tech_candidates_cache.json").read_text())
             for c in cand_data.get("candidates", []):
                 price_lookup[c["symbol"]] = c["price"]
                 tech_lookup[c["symbol"]]  = c

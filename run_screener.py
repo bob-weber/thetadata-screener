@@ -10,6 +10,8 @@ from gui.main_window import MainWindow
 
 
 def main():
+    from core.paths import chdir_repo
+    chdir_repo()
     # Market data now comes from Schwab over HTTPS — no local terminal needed.
     app = QApplication(sys.argv)
     # Wayland/GNOME matches the running window to an installed .desktop file by

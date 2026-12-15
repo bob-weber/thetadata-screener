@@ -16,9 +16,9 @@ from .sizing import elastic
 from .collapsible import CollapsibleGroupBox
 from .workers import StockScanWorker, UniverseWorker
 
-PRICE_CACHE      = "price_screen_cache.json"
-CANDIDATES_CACHE = "tech_candidates_cache.json"
-MY_STOCKS_FILE   = Path("my_positions.txt")
+PRICE_CACHE      = "data/price_screen_cache.json"
+CANDIDATES_CACHE = "data/tech_candidates_cache.json"
+MY_STOCKS_FILE   = Path("data/my_positions.txt")
 
 # Ticker Source modes
 SRC_UNIVERSE = 0
@@ -188,7 +188,8 @@ class StockScannerTab(QWidget):
             self._specify_edit.setText(", ".join(tickers))
 
     def _save_my_stocks(self):
-        MY_STOCKS_FILE.write_text(
+        from core.paths import prepare
+        prepare(MY_STOCKS_FILE).write_text(
             "\n".join(_parse_ticker_list(self._specify_edit.text())) + "\n")
 
     def _flush_saves(self):

@@ -34,11 +34,10 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 from core import schwab_client, tastytrade_client
-
-REPO_ROOT = Path(__file__).resolve().parent.parent
+from core.paths import REPO_ROOT, data_file
 SCHWAB_QUOTE_BATCH = 250            # same batch size the price screen uses
 SOURCE_MODES = ("auto", "schwab", "tastytrade")
-POSITIONS_FILE = Path("positions.json")
+POSITIONS_FILE = data_file("positions.json")
 
 # Schwab account names by the last 3 digits of the account number, as
 # schwab.com shows them ("...576"). Unlisted accounts are reported as "...NNN".
@@ -129,7 +128,7 @@ class Sources:
 
 def open_sources(mode: str = "auto", schwab_login=None, tasty_login=None) -> Sources:
     """Log in to the brokers `mode` allows. "auto" uses both (tastytrade only
-    when tastytrade_creds.txt exists); "schwab" / "tastytrade" never touch the
+    when creds/tastytrade_creds.txt exists); "schwab" / "tastytrade" never touch the
     other broker at all. Never prompts: a failed login is noted in src.errors
     and leaves that client None. Creds paths are relative to the working
     directory, so call this from the repo root."""

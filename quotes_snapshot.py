@@ -5,21 +5,21 @@ and the morning brief.
 Two sources, Schwab and tastytrade, either of which can fail without stopping
 the run. Schwab uses the same cached token as the screener
 (``core.schwab_client``) and never prompts for login; tastytrade is used when
-tastytrade_creds.txt exists (``core.tastytrade_client``); the code that picks
-between them lives in ``core.brokers``. Positions come from ``positions.json``
+creds/tastytrade_creds.txt exists (``core.tastytrade_client``); the code that picks
+between them lives in ``core.brokers``. Positions come from ``data/positions.json``
 when that file exists (written by ``lso_position_sync.py``), so a roll check
 can quote chains from whichever broker is logged in — tastytrade for Schwab
 lines included. Without the file, open positions are listed live from every
 account both brokers can see:
 
-    <venv python> lso_position_sync.py                    # → positions.json
-    <venv python> quotes_snapshot.py                      # → quotes_snapshot.json
+    <venv python> lso_position_sync.py                    # → data/positions.json
+    <venv python> quotes_snapshot.py                      # → data/quotes_snapshot.json
     <venv python> quotes_snapshot.py MU UPST VST          # plus extra tickers
     <venv python> quotes_snapshot.py --stdout             # print instead of writing
     <venv python> quotes_snapshot.py -c KTOS:261211C33 KTOS:261218C34
                                                           # plus extra option contracts
 
-Output goes to quotes_snapshot.json in the repo folder (overwritten each run;
+Output goes to data/quotes_snapshot.json (overwritten each run;
 -o picks another path). Attach that file to the chat.
 
 <venv python> is gui-env/bin/python on Linux, venv\\Scripts\\python on Windows.
@@ -31,7 +31,7 @@ put intrinsic = max(0, strike - underlying last), call = max(0, last - strike),
 time_value = mark - intrinsic (not clamped; can dip below 0 on deep ITM lines).
 --source schwab or --source tastytrade uses that broker alone for quotes
 and chains, never logging in to the other. Positions still come from
-positions.json when it is present, so --source tastytrade can price Schwab
+data/positions.json when it is present, so --source tastytrade can price Schwab
 shorts. --live-positions lists the book from the brokers instead.
 "source_mode" in the output records which quote source ran.
 Every quote, option row and roll target carries "source": "schwab" or
@@ -239,13 +239,14 @@ def add_roll_targets(src: Sources, options: list[dict], today: date) -> None:
 
 
 def main() -> int:
-    os.chdir(ROOT)                  # creds/token paths are repo-relative
+    from core.paths import chdir_repo, data_file
+    chdir_repo()
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("symbols", nargs="*", help="extra tickers")
     ap.add_argument("-f", "--file", action="append", default=[],
                     help="ticker file (repeatable)")
-    ap.add_argument("-o", "--out", default=str(ROOT / "quotes_snapshot.json"),
-                    help="output file (default: quotes_snapshot.json in the repo folder)")
+    ap.add_argument("-o", "--out", default=str(data_file("quotes_snapshot.json")),
+                    help="output file (default: data/quotes_snapshot.json)")
     ap.add_argument("--stdout", action="store_true", help="print the JSON instead")
     ap.add_argument("-c", "--contract", action="extend", nargs="+", default=[],
                     metavar="UND:YYMMDDCSTRIKE",
@@ -256,7 +257,7 @@ def main() -> int:
                          "chains")
     ap.add_argument("--positions", default=str(POSITIONS_FILE),
                     help="positions file from lso_position_sync.py "
-                         "(default: positions.json)")
+                         "(default: data/positions.json)")
     ap.add_argument("--live-positions", action="store_true",
                     help="list positions from the brokers instead of the file")
     ap.add_argument("--no-targets", action="store_true",
@@ -278,7 +279,7 @@ def main() -> int:
     src = open_sources(args.source)
     result["source_mode"] = args.source
     if not src.live() and not src.errors:
-        print("No tastytrade_creds.txt — --source tastytrade needs it "
+        print("No creds/tastytrade_creds.txt — --source tastytrade needs it "
               "(see tastytrade_creds.txt.example).", file=sys.stderr)
         return 1
 
@@ -332,9 +333,11 @@ def main() -> int:
     if args.stdout:
         print(text)
     else:
-        tmp = f"{args.out}.tmp"
-        Path(tmp).write_text(text)
-        os.replace(tmp, args.out)
+        from core.paths import prepare
+        out = prepare(args.out)
+        tmp = out.with_name(out.name + ".tmp")
+        tmp.write_text(text)
+        os.replace(tmp, out)
         accts = sorted({o["account"] for o in result["options"]})
         print(f"Wrote {args.out}: {len(result['quotes'])} stocks, "
               f"{len(result['options'])} short options ({', '.join(accts) or 'none'})"
