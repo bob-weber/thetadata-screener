@@ -32,6 +32,9 @@ universe_dropped.json
 # Python virtual environments
 gui-env/
 
+# Daily bar cache for quotes_snapshot
+.cache/
+
 # Python cache
 __pycache__/
 *.pyc

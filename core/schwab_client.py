@@ -247,6 +247,22 @@ def price_history_daily(client: Client, symbol: str, *,
         symbol, start_datetime=start, end_datetime=end))
 
 
+def price_history_3m(client: Client, symbol: str) -> dict:
+    """About 3 months of daily OHLC from the pricehistory endpoint.
+
+    schwab-py's Period enum has no three-month name, but period 3 with
+    periodType month is the API value that window uses.
+    """
+    history = client.PriceHistory
+    return _json(client.get_price_history(
+        symbol,
+        period_type=history.PeriodType.MONTH,
+        period=history.Period(3),
+        frequency_type=history.FrequencyType.DAILY,
+        frequency=history.Frequency(1),
+    ))
+
+
 _INTRADAY_METHODS = {
     1:  "get_price_history_every_minute",
     5:  "get_price_history_every_five_minutes",

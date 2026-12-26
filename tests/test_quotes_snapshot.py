@@ -10,8 +10,9 @@ main() does), so this file leaves the other tests' temp directories alone.
 import json
 import tempfile
 import unittest
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
+from unittest import mock
 
 import quotes_snapshot as qs
 from core import brokers
@@ -241,6 +242,74 @@ class RollTargetFallback(unittest.TestCase):
         err = qs._roll_target(src, self.ROW, 1, FRI)["error"]
         self.assertIn("schwab: 503 boom", err)
         self.assertIn("tastytrade: HTTP 502", err)
+
+
+def _bars(n, close=100.0):
+    start = date(2026, 9, 1)
+    out = []
+    for i in range(n):
+        out.append({"date": (start + timedelta(days=i)).isoformat(),
+                    "open": close, "high": close + 1, "low": close - 1,
+                    "close": close})
+    return out
+
+
+class Technicals(unittest.TestCase):
+    def test_short_history_is_null(self):
+        tech = qs.technicals_for(_bars(40), 100.0)
+        self.assertIsNone(tech["atr14"])
+        self.assertIsNone(tech["washout"])
+        self.assertIsNone(tech["cc_target_band"])
+
+    def test_flat_history_has_averages_and_a_call_band(self):
+        tech = qs.technicals_for(_bars(60), 100.0)
+        self.assertEqual(tech["sma20"], 100.0)
+        self.assertEqual(tech["sma50"], 100.0)
+        self.assertIsNone(tech["bb_pct"])          # zero width band
+        self.assertEqual(tech["pct_vs_sma20"], 0.0)
+        self.assertIsNone(tech["washout"])
+        self.assertEqual(tech["atr14"], 2.0)
+        self.assertEqual(tech["cc_target_band"], [102.0, 103.0])
+
+    def test_headroom_is_only_on_calls(self):
+        quotes = {"X": {"last": 100.0, "technicals": {"atr14": 2.0}}}
+        rows = [
+            {"type": "C", "underlying": "X", "strike": 106.0, "underlying_last": 100.0},
+            {"type": "P", "underlying": "X", "strike": 90.0, "underlying_last": 100.0},
+        ]
+        qs.attach_headroom(rows, quotes)
+        self.assertEqual(rows[0]["headroom_atr"], 3.0)
+        self.assertNotIn("headroom_atr", rows[1])
+
+    def test_second_load_reuses_the_trading_date_cache(self):
+        calls = []
+
+        def fake_history(client, symbol):
+            calls.append(symbol)
+            candles = []
+            day = datetime(2026, 9, 1, tzinfo=qs.ET)
+            for i in range(60):
+                stamp = day + timedelta(days=i)
+                candles.append({"datetime": int(stamp.timestamp() * 1000),
+                                "open": 10, "high": 11, "low": 9, "close": 10})
+            return {"candles": candles}
+
+        now = datetime(2026, 12, 26, 12, 0, tzinfo=qs.ET)
+        with tempfile.TemporaryDirectory() as d:
+            cwd = Path.cwd()
+            try:
+                import os
+                os.chdir(d)
+                with mock.patch.object(qs.schwab_client, "price_history_3m", fake_history):
+                    first, n1 = qs.load_daily_bars(object(), ["MU"], now=now)
+                    second, n2 = qs.load_daily_bars(object(), ["MU"], now=now)
+            finally:
+                os.chdir(cwd)
+        self.assertEqual(n1, 1)
+        self.assertEqual(n2, 0)
+        self.assertEqual(calls, ["MU"])
+        self.assertEqual(len(first["MU"]), 60)
+        self.assertEqual(second["MU"], first["MU"])
 
 
 if __name__ == "__main__":
