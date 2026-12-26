@@ -247,6 +247,22 @@ def price_history_daily(client: Client, symbol: str, *,
         symbol, start_datetime=start, end_datetime=end))
 
 
+def price_history_3m(client: Client, symbol: str) -> dict:
+    """About 3 months of daily OHLC from the pricehistory endpoint.
+
+    schwab-py's Period enum has no three-month name, but period 3 with
+    periodType month is the API value that window uses.
+    """
+    history = client.PriceHistory
+    return _json(client.get_price_history(
+        symbol,
+        period_type=history.PeriodType.MONTH,
+        period=history.Period(3),
+        frequency_type=history.FrequencyType.DAILY,
+        frequency=history.Frequency(1),
+    ))
+
+
 _INTRADAY_METHODS = {
     1:  "get_price_history_every_minute",
     5:  "get_price_history_every_five_minutes",
@@ -270,9 +286,10 @@ def price_history_intraday(client: Client, symbol: str, *, minutes: int = 30,
 
 # ── Account ledger (portfolio sync) ───────────────────────────────────────────
 
-# Schwab only serves transactions whose start date is within this many days of
-# today — older history still needs a TOS Account Statement CSV import.
-TRANSACTIONS_MAX_DAYS = 60
+# Schwab rejects a start more than a year before the end date. 364 days is the
+# longest window that still returns; 365 is refused. Older history still needs
+# a TOS Account Statement CSV import.
+TRANSACTIONS_MAX_DAYS = 364
 
 
 def account_numbers(client: Client) -> list[dict]:
@@ -286,9 +303,15 @@ def transactions(client: Client, account_hash: str, *,
                  start_date=None, end_date=None) -> list[dict]:
     """Account ledger for ``account_hash`` (from ``account_numbers``).
 
-    ``start_date`` / ``end_date`` are ``datetime.date``. Schwab rejects a start
-    older than ``TRANSACTIONS_MAX_DAYS`` days; omitted start defaults to that
-    window (schwab-py). Returns the raw transaction list.
+    ``start_date`` / ``end_date`` are ``datetime.date`` or ``datetime.datetime``.
+    A date is sent as midnight UTC of that day, so an end of ``date.today()``
+    excludes the current session; pass a UTC datetime for “through now”.
+    Schwab rejects a start more than a year before the end; ``TRANSACTIONS_MAX_DAYS``
+    is 364, the longest span that still returns. The end should be a UTC datetime
+    so the current session is included, and the start should be measured back
+    from that same UTC time. A start taken from the local date can be 365 days
+    before a UTC end after midnight UTC, which Schwab rejects. Omitted start
+    uses schwab-py's own default, which is shorter. Returns the raw transaction list.
     """
     data = _json(client.get_transactions(
         account_hash, start_date=start_date, end_date=end_date))

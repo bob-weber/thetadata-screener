@@ -4,14 +4,19 @@ Mirrors ``gui.tasty_import`` for the Schwab Trader API ledger
 (``get_transactions``). Account labels match TOS statement imports
 (``54307060SCHW (LSO)``) so a sync merges into the same buckets.
 
-Schwab only returns the last ~60 days of transactions — older history still
-comes from a TOS Account Statement CSV; after that, Sync keeps the book current.
+Schwab returns transactions for up to 364 days — 365 is rejected. The first
+sync asks for that window, measured back from the UTC end time. A later sync
+asks only from the account's last successful sync timestamp.
+
+A put assignment arrives as a share buy at the strike, then a
+``Removed due to Assignment`` row. Those two are paired on ticker, size,
+strike, and ``time``, so the shares stay on the put cycle.
 """
 
 from __future__ import annotations
 
 import re
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 
 from core import schwab_client
 from core.brokers import ACCOUNT_NAMES
@@ -44,6 +49,26 @@ def _money(v) -> float:
         return 0.0
 
 
+def _parse_stamp(raw) -> datetime | None:
+    """A Schwab timestamp. ``tradeDate`` is often a midnight stamp on another day."""
+    if not raw:
+        return None
+    text = str(raw).strip().replace("Z", "+00:00")
+    if re.search(r"[+-]\d{4}$", text):
+        text = text[:-2] + ":" + text[-2:]
+    try:
+        when = datetime.fromisoformat(text)
+    except ValueError:
+        try:
+            return datetime.combine(date.fromisoformat(text[:10]),
+                                    datetime.min.time(), tzinfo=timezone.utc)
+        except ValueError:
+            return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    return when.astimezone(timezone.utc)
+
+
 def _tx_date(item: dict) -> date | None:
     for key in ("tradeDate", "time", "settlementDate"):
         raw = item.get(key) or ""
@@ -63,8 +88,38 @@ def _tx_date(item: dict) -> date | None:
     return None
 
 
+def _item_time(item: dict) -> datetime | None:
+    """The fill clock. Assignment pairing uses this, not ``tradeDate``."""
+    return _parse_stamp(item.get("time"))
+
+
+# Schwab posts the share trade first and the assignment removal a few minutes
+# later. On the stored books the longest unique gap is 34 minutes.
+_ASSIGN_WINDOW = timedelta(minutes=60)
+
+
 def _mdy(d: date) -> str:
     return f"{d.month:02d}/{d.day:02d}/{d.year}"
+
+
+def _fill_fields(item: dict, transfer_item: dict) -> dict:
+    """Clock, open/close, and order id the wheel rebuild uses to pair a roll.
+
+    ``time`` is the fill clock. ``tradeDate`` is sometimes a second earlier or a
+    midnight stamp, so it is only the fallback. Missing fields are omitted so a
+    book written before this still loads.
+    """
+    extra = {}
+    raw_time = item.get("time") or item.get("tradeDate")
+    if raw_time:
+        extra["time"] = str(raw_time)
+    effect = (transfer_item.get("positionEffect") or "").strip().upper()
+    if effect:
+        extra["effect"] = effect
+    order_id = item.get("orderId")
+    if order_id not in (None, ""):
+        extra["orderId"] = str(order_id)
+    return extra
 
 
 def _norm_strike(s) -> str:
@@ -168,11 +223,15 @@ def events_from_transactions(items: list[dict]
                     if not sym:
                         continue
                     assigned = "ASSIGN" in desc_u or "EXERCISE" in desc_u
+                    # Quantity sign is the direction. A journal close has cost 0
+                    # and a negative share count; treating cost <= 0 as a buy
+                    # stored those closes as $0 purchases.
                     events.append({
                         "sym": sym, "date": date_str, "kind": "stock",
-                        "action": "BOT" if cost <= 0 or _money(ti.get("amount")) > 0 else "SOLD",
+                        "action": "SOLD" if _money(ti.get("amount")) < 0 else "BOT",
                         "shares": qty, "amount": round(cost, 2), "fees": fees,
                         "assigned": assigned,
+                        **_fill_fields(item, ti),
                     })
                     fees = 0.0  # only attach fees once
             continue
@@ -197,6 +256,7 @@ def events_from_transactions(items: list[dict]
                     "otype": otype, "amount": cost, "fees": fees,
                     "strike": strike, "exp": exp, "qty": int(qty),
                     "action": action, "roll": False,
+                    **_fill_fields(item, ti),
                 })
                 fees = 0.0
             elif asset in ("EQUITY", "COLLECTIVE_INVESTMENT") and qty:
@@ -208,10 +268,87 @@ def events_from_transactions(items: list[dict]
                     "sym": sym, "date": date_str, "kind": "stock",
                     "action": action, "shares": qty, "amount": cost,
                     "fees": fees, "assigned": False,
+                    **_fill_fields(item, ti),
                 })
                 fees = 0.0
 
+    _mark_assignment_trades(items, events)
     return events, outcomes
+
+
+def _mark_assignment_trades(items: list[dict], events: list[dict]) -> None:
+    """Mark the share trade that belongs to each assignment removal.
+
+    Schwab records a put assignment as a share buy at the strike, then a
+    ``RECEIVE_AND_DELIVER`` row ``Removed due to Assignment``. The two share
+    no order id. Pair them on ticker, share count, strike, and ``time``.
+    An expiration removal is left alone. No match, or more than one unused
+    trade, leaves the share trade unmarked.
+    """
+    removals = []
+    for item in items:
+        if (item.get("status") or "VALID").upper() not in ("VALID", "UNKNOWN", ""):
+            continue
+        if (item.get("type") or "").upper() != "RECEIVE_AND_DELIVER":
+            continue
+        desc = (item.get("description") or "").upper()
+        if "REMOVED DUE TO ASSIGNMENT" not in desc:
+            continue
+        when = _item_time(item)
+        if when is None:
+            continue
+        for ti in _security_legs(item.get("transferItems") or []):
+            inst = ti.get("instrument") or {}
+            if inst.get("assetType") != "OPTION":
+                continue
+            contract = _opt_contract(inst)
+            qty = abs(_money(ti.get("amount")))
+            if not contract or not qty:
+                continue
+            sym, exp, strike, otype = contract
+            removals.append({
+                "when": when, "sym": sym, "exp": exp, "strike": strike,
+                "otype": otype, "shares": qty * 100,
+            })
+    removals.sort(key=lambda row: row["when"])
+
+    trades = []
+    for event in events:
+        if event.get("kind") != "stock" or event.get("assigned"):
+            continue
+        when = _parse_stamp(event.get("time"))
+        shares = float(event.get("shares") or 0)
+        if when is None or not shares:
+            continue
+        price = abs(float(event.get("amount") or 0)) / shares
+        trades.append({"event": event, "when": when, "price": price, "used": False})
+
+    for removal in removals:
+        want_action = "BOT" if removal["otype"] == "PUT" else "SOLD"
+        matches = []
+        for trade in trades:
+            if trade["used"]:
+                continue
+            event = trade["event"]
+            if event.get("sym") != removal["sym"]:
+                continue
+            if event.get("action") != want_action:
+                continue
+            if abs(float(event.get("shares") or 0) - removal["shares"]) > 0.001:
+                continue
+            if abs(trade["price"] - float(removal["strike"])) > 0.001:
+                continue
+            delta = removal["when"] - trade["when"]
+            if delta <= timedelta(0) or delta > _ASSIGN_WINDOW:
+                continue
+            matches.append(trade)
+        if len(matches) != 1:
+            continue
+        trade = matches[0]
+        trade["used"] = True
+        trade["event"]["assigned"] = True
+        trade["event"]["assign_exp"] = removal["exp"]
+        trade["event"]["assign_strike"] = removal["strike"]
 
 
 def gains_from_transactions(items: list[dict]) -> dict:
@@ -271,12 +408,16 @@ def gains_from_transactions(items: list[dict]) -> dict:
                 elif asset in ("EQUITY", "COLLECTIVE_INVESTMENT") and qty:
                     sym = (inst.get("symbol") or "").upper()
                     if sym:
-                        stk_trades.append({
+                        trade = {
                             "date": diso,
                             "action": "SOLD" if qty_signed < 0 else "BOT",
                             "symbol": sym, "shares": qty, "amount": cost,
                             "fees": fees, "desc": desc,
-                        })
+                        }
+                        raw_time = item.get("time") or item.get("tradeDate")
+                        if raw_time:
+                            trade["time"] = str(raw_time)
+                        stk_trades.append(trade)
                         fees = 0.0
 
         if tx_type == "RECEIVE_AND_DELIVER":
@@ -289,18 +430,38 @@ def gains_from_transactions(items: list[dict]) -> dict:
                 sym = (inst.get("symbol") or "").upper()
                 if not (sym and qty):
                     continue
-                stk_trades.append({
+                trade = {
                     "date": diso,
                     "action": "BOT" if qty_signed > 0 else "SOLD",
                     "symbol": sym, "shares": qty,
                     "amount": round(_money(ti.get("cost")), 2),
                     "fees": fees, "desc": desc,
-                })
+                }
+                raw_time = item.get("time") or item.get("tradeDate")
+                if raw_time:
+                    trade["time"] = str(raw_time)
+                stk_trades.append(trade)
                 fees = 0.0
 
+    _mark_gains_assignments(items, stk_trades)
     return {"deposits": deposits, "balances": [],
             "opt_trades": opt_trades, "stk_trades": stk_trades,
             "opening": None}
+
+
+def _mark_gains_assignments(items: list[dict], stk_trades: list[dict]) -> None:
+    """Mark the gains-tab share buy that belongs to each put assignment."""
+    events = []
+    for trade in stk_trades:
+        events.append({
+            "kind": "stock", "sym": trade["symbol"], "action": trade["action"],
+            "shares": trade["shares"], "amount": trade["amount"],
+            "time": trade.get("time"), "assigned": False, "_trade": trade,
+        })
+    _mark_assignment_trades(items, events)
+    for event in events:
+        if event.get("assigned"):
+            event["_trade"]["assigned"] = True
 
 
 def holdings_from_equities(equities: list[dict],
@@ -315,11 +476,20 @@ def holdings_from_equities(equities: list[dict],
 
 
 def sync_start_date(existing_events: list[dict]) -> date:
-    """Start of the pull window, clamped to Schwab's ~60-day limit."""
+    """Start of the pull window, clamped to Schwab's 364-day limit.
+
+    A book that still has a broker trade with only a date is pulled from the
+    start of that window, so a sync can fill in the time, open/close, and
+    order id. Combined TOS roll rows stay date-only and do not force that
+    full pull on every later sync.
+    """
     today = date.today()
-    earliest_allowed = today - timedelta(days=schwab_client.TRANSACTIONS_MAX_DAYS - 1)
+    earliest_allowed = today - timedelta(days=schwab_client.TRANSACTIONS_MAX_DAYS)
+    events = existing_events or []
+    if any(not e.get("roll") and not e.get("time") for e in events):
+        return earliest_allowed
     dates = []
-    for e in existing_events or []:
+    for e in events:
         raw = e.get("date") or ""
         parts = raw.split("/")
         if len(parts) != 3:
@@ -353,9 +523,19 @@ def list_accounts(client) -> list[dict]:
 def fetch_account_bundle(client, number: str, account_hash: str,
                          existing_events: list[dict] | None = None
                          ) -> dict:
-    """Pull transactions + equity positions for one Schwab account."""
-    start = sync_start_date(existing_events or [])
-    end = date.today()
+    """Pull new ledger rows + equity positions for one Schwab account.
+
+    ``existing_events`` is unused. With no last-sync timestamp, the pull is
+    the longest window Schwab accepts, measured back from the UTC end time.
+    A later sync starts at that timestamp. The end is the current UTC time
+    so the current session is included.
+    """
+    del existing_events
+    from .ledger import format_sync_time, last_sync, schwab_sync_window
+
+    label = account_label(number)
+    end = datetime.now(timezone.utc)
+    start, warning = schwab_sync_window(last_sync(label), end)
     items = schwab_client.transactions(
         client, account_hash, start_date=start, end_date=end)
     events, outcomes = events_from_transactions(items)
@@ -363,13 +543,18 @@ def fetch_account_bundle(client, number: str, account_hash: str,
     snap = schwab_client.account_snapshot(client, account_hash)
     holdings = holdings_from_equities(snap["equities"])
     return {
-        "label": account_label(number),
+        "label": label,
         "number": number,
         "hash": account_hash,
+        "source": "schwab",
+        "transactions": items,
         "events": events,
         "outcomes": outcomes,
         "gains": gains,
         "holdings": holdings,
         "available_cash": snap.get("available_cash"),
         "tx_count": len(items),
+        "synced_at": format_sync_time(end),
+        "sync_start": format_sync_time(start),
+        "warning": warning,
     }

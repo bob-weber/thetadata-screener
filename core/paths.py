@@ -22,6 +22,7 @@ _CRED_NAMES = (
 _DATA_GLOBS = (
     "my_option_events*.json",
     "gains_history*.json",
+    "transactions*.json",
     "my_option_positions.json",
     "my_stock_positions.json",
     "my_option_superseded.json",

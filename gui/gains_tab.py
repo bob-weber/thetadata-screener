@@ -28,7 +28,8 @@ _RANGE_OPTIONS = [
     ("Custom…",  "custom"),
 ]
 
-from .account_store import events_path, gains_path, keep_unreadable, list_accounts, write_json
+from .account_store import gains_path, keep_unreadable, list_accounts, write_json
+from .ledger import derive_gains, has_ledger
 from .sharebook import ShareBook
 
 _DEPOSIT_TYPES    = {"CRC"}
@@ -157,10 +158,15 @@ def parse_statement(path: Path) -> dict:
                 action = stk.group(1).upper()
                 shares = abs(float(stk.group(2)))
                 symbol = stk.group(3).upper()
-                stk_trades.append({
+                trade = {
                     "date": diso, "action": action, "symbol": symbol,
                     "shares": shares, "amount": amount, "fees": fees, "desc": desc,
-                })
+                }
+                if len(cells) > 1 and cells[1]:
+                    trade["time"] = f"{diso}T{cells[1]}"
+                if _STK_EXP_RE.match(desc) and action == "BOT":
+                    trade["assigned"] = True
+                stk_trades.append(trade)
 
     balances = [{"date": d, "balance": b} for d, b in sorted(day_balance.items())]
     return {"deposits": deposits, "balances": balances,
@@ -184,6 +190,17 @@ def _load_history(path: Path) -> dict:
             # Unreadable: keep a copy before an import can save over it.
             keep_unreadable(path)
     return _blank_history()
+
+
+def load_account_history(acct: str) -> dict:
+    """Gains history for one account. A raw ledger is preferred when present."""
+    if acct and has_ledger(acct):
+        data = derive_gains(acct)
+        for k in ("deposits", "balances", "opt_trades", "stk_trades"):
+            data.setdefault(k, [])
+        _drop_split_roll_duplicates(data["opt_trades"])
+        return data
+    return _load_history(gains_path(acct)) if acct else _blank_history()
 
 
 def _save_history(path: Path, data: dict) -> None:
@@ -337,12 +354,12 @@ def _account_transfers(acct: str) -> tuple[list[dict], list[dict]]:
     new one with no cost at all. The Positions tab squares each account with
     the holdings its newest statement lists; this reuses that.
     """
-    from .positions_tab import holdings_adjustments
+    from .positions_tab import holdings_adjustments, load_account_book
     try:
-        d = json.loads(events_path(acct).read_text())
+        events, _outcomes, holdings, _cash = load_account_book(acct)
     except Exception:
         return [], []
-    return holdings_adjustments(d.get("events", []), d.get("holdings"))
+    return holdings_adjustments(events, holdings)
 
 
 def _iso(mdy: str) -> str:
@@ -361,9 +378,156 @@ def with_fees(data: dict) -> dict:
             "stk_trades": net(data.get("stk_trades", []))}
 
 
+def _trade_time(trade: dict):
+    """Fill clock on a stock trade, or None when the row has no time."""
+    raw = trade.get("time")
+    if not raw:
+        return None
+    text = str(raw).strip().replace("Z", "+00:00")
+    if len(text) > 10 and text[10] == "T" and text[-5] in "+-" and ":" not in text[-5:]:
+        text = text[:-2] + ":" + text[-2:]
+    try:
+        return datetime.fromisoformat(text)
+    except ValueError:
+        return None
+
+
+def _order_assignment_sales(trades: list[dict]) -> list[dict]:
+    """Put an assignment buy ahead of a same-day sale of those shares.
+
+    Trade time decides the order when both rows have it. A ledger stored
+    newest first can still list the sale before the assignment, and a sale
+    with no shares on the books realizes the whole proceeds. When that sale
+    would have no cost from the assignment, the assignment is applied first.
+    """
+    rows = [dict(t) for t in trades]
+    rows.sort(key=lambda t: t.get("date") or "")
+    by_date: dict[str, list[dict]] = {}
+    for trade in rows:
+        by_date.setdefault(trade.get("date") or "", []).append(trade)
+    ordered: list[dict] = []
+    for day in by_date:
+        day_rows = by_date[day]
+        if all(_trade_time(t) is not None for t in day_rows):
+            day_rows = sorted(day_rows, key=_trade_time)
+        ordered.extend(day_rows)
+
+    book = ShareBook()
+    out: list[dict] = []
+    pending = list(ordered)
+    while pending:
+        trade = pending.pop(0)
+        if trade.get("action") == "BOT":
+            book.buy(trade["symbol"], float(trade["shares"]), float(trade.get("amount") or 0))
+            out.append(trade)
+            continue
+        short = float(trade["shares"]) - book.shares(trade["symbol"])
+        if short > 0.0001 and not trade.get("transfer"):
+            match = next((i for i, later in enumerate(pending)
+                          if later.get("assigned")
+                          and later.get("action") == "BOT"
+                          and later.get("symbol") == trade.get("symbol")
+                          and later.get("date") == trade.get("date")), None)
+            if match is not None:
+                buy = pending.pop(match)
+                pending.insert(0, trade)
+                pending.insert(0, buy)
+                continue
+        book.sell(trade["symbol"], float(trade["shares"]),
+                  float(trade.get("amount") or 0), bool(trade.get("transfer")))
+        out.append(trade)
+    return out
+
+
 def prepared(data: dict, acct: str | None) -> dict:
     """What the charts calculate on: fees netted in, transfers applied."""
-    return with_transfers(with_fees(data), acct)
+    data = with_fees(data)
+    data = {**data, "stk_trades": _order_assignment_sales(data.get("stk_trades", []))}
+    return with_transfers(data, acct)
+
+
+def _zero_stock_trade(trade: dict, action: str) -> bool:
+    return (trade.get("action") == action
+            and abs(float(trade.get("amount") or 0)) < 0.005)
+
+
+def _drop_internal_stock_journals(trades: list[dict]) -> list[dict]:
+    """Drop a same-day $0 sale and $0 buy of the same shares.
+
+    Those two rows are one internal journal. Keeping them would sell the lot
+    at no proceeds and buy it back at no cost.
+    """
+    used: set[int] = set()
+    drop: set[int] = set()
+    buys = [(i, t) for i, t in enumerate(trades) if _zero_stock_trade(t, "BOT")]
+    for i, sale in enumerate(trades):
+        if not _zero_stock_trade(sale, "SOLD"):
+            continue
+        for j, buy in buys:
+            if j in used or buy.get("symbol") != sale.get("symbol"):
+                continue
+            if buy.get("date") != sale.get("date"):
+                continue
+            if abs(float(buy.get("shares") or 0) - float(sale.get("shares") or 0)) > 0.001:
+                continue
+            drop.update((i, j))
+            used.add(j)
+            break
+    return [t for i, t in enumerate(trades) if i not in drop]
+
+
+def _journal_stock_trades(trades: list[dict], acct: str) -> list[dict]:
+    """This account's stock trades with journal cost kept, in memory only."""
+    trades = _drop_internal_stock_journals([dict(t) for t in trades])
+    books: dict[str, list[dict]] = {acct: trades}
+    for other in list_accounts():
+        if other == acct:
+            continue
+        try:
+            raw = load_account_history(other).get("stk_trades", [])
+        except Exception:
+            continue
+        books[other] = _drop_internal_stock_journals([dict(t) for t in raw])
+
+    sales = [(name, t) for name, rows in books.items()
+             for t in rows if _zero_stock_trade(t, "SOLD")]
+    buys = [(name, t) for name, rows in books.items()
+            for t in rows if _zero_stock_trade(t, "BOT")]
+    sales.sort(key=lambda item: item[1].get("date") or "")
+    used: set[int] = set()
+    matches = []
+    for sale_acct, sale in sales:
+        for n, (buy_acct, buy) in enumerate(buys):
+            if n in used or buy_acct == sale_acct:
+                continue
+            if (buy.get("symbol") != sale.get("symbol")
+                    or buy.get("date") != sale.get("date")):
+                continue
+            if abs(float(buy.get("shares") or 0) - float(sale.get("shares") or 0)) > 0.001:
+                continue
+            used.add(n)
+            matches.append((sale_acct, sale, buy_acct, buy))
+            break
+
+    for sale_acct, sale, buy_acct, buy in matches:
+        book = ShareBook()
+        for trade in sorted(books[sale_acct], key=lambda t: t.get("date") or ""):
+            if trade is sale:
+                break
+            book.apply(trade["symbol"], trade["action"], float(trade["shares"]),
+                       float(trade.get("amount") or 0), bool(trade.get("transfer")))
+        held = book.shares(sale["symbol"])
+        shares = float(sale["shares"])
+        cost = 0.0
+        if held > 0:
+            cost = book.pos[sale["symbol"]][1] / held * min(shares, held)
+        cost = round(cost, 2)
+        sale["transfer"] = True
+        sale["amount"] = cost
+        buy["amount"] = -cost
+        buy["transfer"] = True
+
+    return trades
 
 
 def with_transfers(data: dict, acct: str | None) -> dict:
@@ -379,6 +543,8 @@ def with_transfers(data: dict, acct: str | None) -> dict:
     """
     if not acct:
         return data
+    data = {**data, "stk_trades": _journal_stock_trades(
+        data.get("stk_trades", []), acct)}
     seeded, moved = _account_transfers(acct)
     ins  = [{"date": _iso(e["date"]), "action": "BOT", "symbol": e["sym"],
              "shares": e["shares"], "amount": e["amount"],
@@ -1031,11 +1197,13 @@ class GainsTab(QWidget):
     def load_account(self, acct: str):
         """Switch to an account's gains history and redraw."""
         self._account = acct
-        self._data = _load_history(gains_path(acct)) if acct else _blank_history()
+        self._data = load_account_history(acct)
         self._refresh_chart()
 
     def process_csv(self, path: str, account: str):
         """Merge an imported statement into the given account's gains history."""
+        if account and has_ledger(account):
+            return
         try:
             parsed = parse_statement(Path(path))
         except ValueError:
@@ -1043,10 +1211,21 @@ class GainsTab(QWidget):
         self.merge_parsed(account, parsed)
 
     def merge_parsed(self, account: str, parsed: dict):
-        """Merge a pre-parsed gains dict (TOS CSV or tastytrade sync) into ``account``."""
-        if not account or not parsed:
+        """Merge a pre-parsed gains dict (TOS CSV or broker sync) into ``account``.
+
+        After a ledger sync the derived history replaces the gains cache, so
+        a full-window pull is not merged on top of the previous cache.
+        """
+        if not account:
             return
         self._account = account
+        if has_ledger(account):
+            self._data = load_account_history(account)
+            _save_history(gains_path(account), self._data)
+            self._refresh_chart()
+            return
+        if not parsed:
+            return
         self._data = _load_history(gains_path(account))
         merge_statement(self._data, parsed)
         _save_history(gains_path(account), self._data)
@@ -1257,12 +1436,12 @@ class WeeklyRorTab(QWidget):
     def load_account(self, acct: str):
         """Switch to an account's gains history and redraw."""
         self._account = acct
-        self._data = _load_history(gains_path(acct)) if acct else _blank_history()
+        self._data = load_account_history(acct)
         self._refresh()
 
     def reload(self, *_):
         """Re-read the active account's history (after import or clear) and redraw."""
-        self._data = _load_history(gains_path(self._account)) if self._account else _blank_history()
+        self._data = load_account_history(self._account)
         self._refresh()
 
     # ── drawing ─────────────────────────────────────────────────────────────

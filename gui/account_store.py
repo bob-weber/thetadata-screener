@@ -1,9 +1,10 @@
 """Per-account file storage for the portfolio tracker.
 
-Each brokerage account keeps its own pair of JSON files:
+Each brokerage account keeps its own JSON files:
 
-    data/my_option_events_<acct>.json   — wheel-cycle cash events (Positions tab)
-    data/gains_history_<acct>.json      — deposits / balances / trades (P&L + Weekly RoR)
+    data/transactions_<acct>.json       — raw broker ledger (source of truth)
+    data/my_option_events_<acct>.json   — derived wheel-cycle cash events (Positions tab)
+    data/gains_history_<acct>.json      — derived deposits / balances / trades (P&L + Weekly RoR)
 
 ``<acct>`` is the TOS account number, sanitised for the filesystem. Several
 accounts can therefore coexist side by side; importing a statement routes to its
@@ -24,6 +25,7 @@ from core.paths import DATA_DIR, data_file, ensure_dirs
 
 _EVENTS_PREFIX = "my_option_events_"
 _GAINS_PREFIX  = "gains_history_"
+_LEDGER_PREFIX = "transactions_"
 _SUFFIX        = ".json"
 
 # Pre-existing single-account files, migrated into per-account buckets once.
@@ -52,23 +54,31 @@ def gains_path(acct: str) -> Path:
     return data_file(f"{_GAINS_PREFIX}{safe_token(acct)}{_SUFFIX}")
 
 
-def _account_in(p: Path) -> str:
-    """The account id recorded in an events file, falling back to its filename token."""
+def ledger_path(acct: str) -> Path:
+    ensure_dirs()
+    return data_file(f"{_LEDGER_PREFIX}{safe_token(acct)}{_SUFFIX}")
+
+
+def _account_in(p: Path, prefix: str) -> str:
+    """The account id recorded in an account file, falling back to its filename token."""
     try:
         acct = (json.loads(p.read_text()).get("account") or "").strip()
     except Exception:
         acct = ""
-    return acct or p.stem[len(_EVENTS_PREFIX):]
+    return acct or p.stem[len(prefix):]
 
 
 def list_accounts() -> list[str]:
     """All known account ids, most-recently-used first."""
     ensure_dirs()
-    paths = sorted(DATA_DIR.glob(f"{_EVENTS_PREFIX}*{_SUFFIX}"),
-                   key=lambda p: p.stat().st_mtime, reverse=True)
+    paths = []
+    for prefix in (_LEDGER_PREFIX, _EVENTS_PREFIX):
+        paths.extend(DATA_DIR.glob(f"{prefix}*{_SUFFIX}"))
+    paths.sort(key=lambda p: p.stat().st_mtime, reverse=True)
     out, seen = [], set()
     for p in paths:
-        acct = _account_in(p)
+        prefix = _LEDGER_PREFIX if p.name.startswith(_LEDGER_PREFIX) else _EVENTS_PREFIX
+        acct = _account_in(p, prefix)
         if acct and acct not in seen:
             seen.add(acct)
             out.append(acct)

@@ -25,8 +25,14 @@ Output goes to data/quotes_snapshot.json (overwritten each run;
 <venv python> is gui-env/bin/python on Linux, venv\\Scripts\\python on Windows.
 
 "quotes" holds every ticker given, every held stock, and every option's
-underlying. "options" holds each SHORT option (long options such as LEAPs are
-skipped) with intrinsic and time value:
+underlying. Each stock quote carries a "technicals" object from about 3 months
+of completed daily bars plus the live price: atr14, sma20, sma50, bb_pct,
+pct_vs_sma20, washout, and cc_target_band. Those bars are cached for the
+trading date in .cache/daily_bars_YYYY-MM-DD.json. A failed history or fewer
+than 50 bars leaves the technicals null and does not fail the snapshot.
+"options" holds each SHORT option (long options such as LEAPs are
+skipped) with intrinsic and time value. Every call also has headroom_atr,
+(strike - price) / atr14.
 put intrinsic = max(0, strike - underlying last), call = max(0, last - strike),
 time_value = mark - intrinsic (not clamped; can dip below 0 on deep ITM lines).
 --source schwab or --source tastytrade uses that broker alone for quotes
@@ -81,8 +87,10 @@ import argparse
 import json
 import os
 import sys
+import math
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))       # main() also chdirs here; importing doesn't
@@ -90,6 +98,10 @@ sys.path.insert(0, str(ROOT))       # main() also chdirs here; importing doesn't
 from core.brokers import (  # noqa: E402
     POSITIONS_FILE, SOURCE_MODES, BrokerError, Sources, fetch_positions,
     fetch_quotes, find_put, held_and_shorts, load_book, open_sources, parse_occ)
+from core import schwab_client  # noqa: E402
+
+ET = ZoneInfo("America/New_York")
+BARS_CACHE_DIR = Path(".cache")
 
 def _read_symbols(paths: list[str]) -> list[str]:
     out: list[str] = []
@@ -219,6 +231,181 @@ def _roll_target(src: Sources, row: dict, weeks: int, friday: date) -> dict:
     }
 
 
+def _null_technicals() -> dict:
+    return {
+        "atr14": None, "sma20": None, "sma50": None, "bb_pct": None,
+        "pct_vs_sma20": None, "washout": None, "cc_target_band": None,
+    }
+
+
+def _trading_date(now: datetime | None = None) -> date:
+    return (now or datetime.now(ET)).astimezone(ET).date()
+
+
+def _bars_cache_path(trading_day: date) -> Path:
+    return BARS_CACHE_DIR / f"daily_bars_{trading_day.isoformat()}.json"
+
+
+def _candle_date(candle: dict) -> date | None:
+    raw = candle.get("datetime")
+    if raw is None:
+        return None
+    return datetime.fromtimestamp(raw / 1000, ET).date()
+
+
+def _completed_bars(candles: list[dict], now: datetime | None = None) -> list[dict]:
+    """Daily OHLC through the last completed session.
+
+    Today's bar is still forming until the 16:00 ET close, so it is dropped
+    and the live quote supplies the current price.
+    """
+    now = (now or datetime.now(ET)).astimezone(ET)
+    today = now.date()
+    # Before the 16:00 ET close on a weekday, today's bar is still forming.
+    session_done = now.weekday() >= 5 or now.hour >= 16
+    bars = []
+    for candle in candles:
+        day = _candle_date(candle)
+        close = candle.get("close")
+        high, low = candle.get("high"), candle.get("low")
+        if day is None or None in (close, high, low):
+            continue
+        if day > today or (day == today and not session_done):
+            continue
+        bars.append({
+            "date": day.isoformat(),
+            "open": candle.get("open"),
+            "high": float(high), "low": float(low), "close": float(close),
+        })
+    bars.sort(key=lambda bar: bar["date"])
+    return bars
+
+
+def _load_bars_cache(trading_day: date) -> dict:
+    path = _bars_cache_path(trading_day)
+    if not path.exists():
+        return {}
+    try:
+        payload = json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError):
+        return {}
+    bars = payload.get("bars")
+    return bars if isinstance(bars, dict) else {}
+
+
+def _save_bars_cache(trading_day: date, bars: dict) -> None:
+    BARS_CACHE_DIR.mkdir(exist_ok=True)
+    path = _bars_cache_path(trading_day)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps({"trading_date": trading_day.isoformat(), "bars": bars}))
+    os.replace(tmp, path)
+
+
+def load_daily_bars(client, symbols: list[str], *,
+                    now: datetime | None = None) -> tuple[dict, int]:
+    """Completed daily bars per symbol, from today's cache when it is there.
+
+    Returns (bars_by_symbol, fetched_count). A symbol already in the cache is
+    not requested again. A failed fetch stores no bars for that symbol.
+    """
+    trading_day = _trading_date(now)
+    cached = _load_bars_cache(trading_day)
+    out = dict(cached)
+    fetched = 0
+    changed = False
+    if client is None:
+        return out, 0
+    for symbol in symbols:
+        if symbol in cached:
+            continue
+        try:
+            data = schwab_client.price_history_3m(client, symbol)
+        except Exception:
+            continue
+        fetched += 1
+        out[symbol] = _completed_bars(data.get("candles") or [], now)
+        changed = True
+    if changed:
+        _save_bars_cache(trading_day, out)
+    return out, fetched
+
+
+def _sma(values: list[float], period: int) -> float | None:
+    if len(values) < period:
+        return None
+    return sum(values[-period:]) / period
+
+
+def _sd(values: list[float], period: int) -> float | None:
+    if len(values) < period:
+        return None
+    window = values[-period:]
+    mean = sum(window) / period
+    return math.sqrt(sum((x - mean) ** 2 for x in window) / period)
+
+
+def _atr14(bars: list[dict]) -> float | None:
+    if len(bars) < 15:
+        return None
+    ranges = []
+    for i, bar in enumerate(bars):
+        high, low = bar["high"], bar["low"]
+        if i == 0:
+            ranges.append(high - low)
+        else:
+            prev = bars[i - 1]["close"]
+            ranges.append(max(high - low, abs(high - prev), abs(low - prev)))
+    atr = sum(ranges[:14]) / 14
+    for tr in ranges[14:]:
+        atr = (atr * 13 + tr) / 14
+    return atr
+
+
+def technicals_for(bars: list[dict] | None, price) -> dict:
+    """ATR, averages, Bollinger %B and the covered-call band for one underlying."""
+    blank = _null_technicals()
+    if not bars or len(bars) < 50 or price in (None, 0):
+        return blank
+    closes = [bar["close"] for bar in bars]
+    atr = _atr14(bars)
+    sma20 = _sma(closes, 20)
+    sma50 = _sma(closes, 50)
+    sd20 = _sd(closes, 20)
+    if None in (atr, sma20, sma50, sd20) or sma20 == 0:
+        return blank
+    price = float(price)
+    pct = (price - sma20) / sma20 * 100
+    bb = None if sd20 == 0 else (price - (sma20 - 2 * sd20)) / (4 * sd20)
+    return {
+        "atr14": atr,
+        "sma20": sma20,
+        "sma50": sma50,
+        "bb_pct": bb,
+        "pct_vs_sma20": pct,
+        "washout": None if bb is None else (bb <= 0.15 and pct <= -10.0),
+        "cc_target_band": [round(price + atr, 2), round(price + 1.5 * atr, 2)],
+    }
+
+
+def attach_technicals(quotes: dict, bars_by_symbol: dict) -> None:
+    for symbol, quote in quotes.items():
+        quote["technicals"] = technicals_for(bars_by_symbol.get(symbol), quote.get("last"))
+
+
+def attach_headroom(rows: list[dict], quotes: dict) -> None:
+    for row in rows:
+        if row.get("type") != "C":
+            continue
+        tech = (quotes.get(row.get("underlying")) or {}).get("technicals") or {}
+        atr = tech.get("atr14")
+        price = row.get("underlying_last")
+        strike = row.get("strike")
+        if atr in (None, 0) or price is None or strike is None:
+            row["headroom_atr"] = None
+        else:
+            row["headroom_atr"] = round((float(strike) - float(price)) / float(atr), 2)
+
+
 def add_roll_targets(src: Sources, options: list[dict], today: date) -> None:
     """Attach "roll_target" to each short put needing a roll, in place.
 
@@ -322,6 +509,12 @@ def main() -> int:
                 result["missing"].append(pos["symbol"])
             und_last = result["quotes"].get(pos["underlying"], {}).get("last")
             result[key].append(_option_row(pos, q, und_last, today))
+
+    bars, _fetched = load_daily_bars(src.schwab, list(result["quotes"]))
+    attach_technicals(result["quotes"], bars)
+    attach_headroom(result["options"], result["quotes"])
+    if extra:
+        attach_headroom(result["contracts"], result["quotes"])
 
     if not args.no_targets and src.live():
         add_roll_targets(src, result["options"], today)
