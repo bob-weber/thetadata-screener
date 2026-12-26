@@ -165,6 +165,31 @@ def _opt_action(action: str) -> str:
     return "SOLD"
 
 
+def _opt_effect(action: str) -> str | None:
+    """OPENING or CLOSING from tastytrade's 'Sell to Open' / 'Buy to Close'."""
+    a = (action or "").upper().replace(" ", "_").replace("-", "_")
+    if "CLOSE" in a:
+        return "CLOSING"
+    if "OPEN" in a:
+        return "OPENING"
+    return None
+
+
+def _fill_fields(item: dict, action: str) -> dict:
+    """Keep executed-at, and the order id and open/close when the row has them."""
+    extra = {}
+    executed = item.get("executed-at")
+    if executed:
+        extra["time"] = str(executed)
+    effect = _opt_effect(action)
+    if effect:
+        extra["effect"] = effect
+    order_id = item.get("order-id")
+    if order_id not in (None, ""):
+        extra["orderId"] = str(order_id)
+    return extra
+
+
 def events_from_transactions(items: list[dict]
                              ) -> tuple[list[dict], dict[tuple, str]]:
     """Map tastytrade ledger items → (cash events, RAD-style outcomes)."""
@@ -215,6 +240,7 @@ def events_from_transactions(items: list[dict]
                     "strike": strike, "exp": exp, "qty": int(qty),
                     "action": _opt_action(action or sub),
                     "roll": False,
+                    **_fill_fields(item, action or sub),
                 })
             else:
                 sym = (item.get("symbol") or "").upper()
@@ -225,6 +251,23 @@ def events_from_transactions(items: list[dict]
                     "action": _opt_action(action or sub),
                     "shares": qty, "amount": amount, "fees": fees,
                     "assigned": False,
+                    **_fill_fields(item, action or sub),
+                })
+            continue
+
+        # An option moved between accounts is a Receive Deliver, not a trade.
+        # Buy opens or adds the contract; sell closes the one that left.
+        if tx_type == "Receive Deliver" and instr == "Equity Option":
+            contract = _opt_contract(item)
+            if contract and qty:
+                sym, exp, strike, otype = contract
+                events.append({
+                    "sym": sym, "date": date_str, "kind": "opt",
+                    "otype": otype, "amount": amount, "fees": fees,
+                    "strike": strike, "exp": exp, "qty": int(qty),
+                    "action": _opt_action(action or sub),
+                    "roll": False,
+                    **_fill_fields(item, action or sub),
                 })
             continue
 
@@ -295,10 +338,16 @@ def gains_from_transactions(items: list[dict]) -> dict:
             sym = (item.get("symbol") or "").upper()
             if sym and qty:
                 action = _opt_action(action or sub)
-                stk_trades.append({
+                trade = {
                     "date": diso, "action": action, "symbol": sym,
                     "shares": qty, "amount": amount, "fees": fees, "desc": desc,
-                })
+                }
+                raw_time = item.get("executed-at") or item.get("transaction-date")
+                if raw_time:
+                    trade["time"] = str(raw_time)
+                if "assignment" in sub.lower() or "assignment" in desc.lower():
+                    trade["assigned"] = True
+                stk_trades.append(trade)
 
     return {"deposits": deposits, "balances": [],
             "opt_trades": opt_trades, "stk_trades": stk_trades,
@@ -332,6 +381,8 @@ def holdings_from_positions(positions: list[dict],
 
 def sync_start_date(existing_events: list[dict]) -> str | None:
     """Overlap window for a re-sync, or None to pull the full ledger."""
+    if any(not e.get("time") for e in existing_events or []):
+        return None
     dates = []
     for e in existing_events:
         raw = e.get("date") or ""
@@ -375,21 +426,36 @@ def available_cash_from_balances(balances: dict) -> float | None:
 def fetch_account_bundle(client: tt.TastyClient, number: str, nickname: str,
                          existing_events: list[dict] | None = None
                          ) -> dict:
-    """Pull transactions + positions for one account and convert them."""
-    start = sync_start_date(existing_events or [])
+    """Pull new ledger rows + positions for one account and convert them.
+
+    ``existing_events`` is unused. With no last-sync timestamp, the full
+    ledger is pulled. A later sync starts on the date of that timestamp.
+    """
+    del existing_events
+    from datetime import datetime, timezone
+    from .ledger import format_sync_time, last_sync, tasty_sync_window
+
+    label = account_label(number, nickname)
+    end = datetime.now(timezone.utc)
+    start, warning = tasty_sync_window(last_sync(label), end)
     items = client.transactions(number, start_date=start)
     events, outcomes = events_from_transactions(items)
     gains = gains_from_transactions(items)
     holdings = holdings_from_positions(client.positions(number))
     available_cash = available_cash_from_balances(client.balances(number))
     return {
-        "label": account_label(number, nickname),
+        "label": label,
         "number": number,
         "nickname": nickname,
+        "source": "tastytrade",
+        "transactions": items,
         "events": events,
         "outcomes": outcomes,
         "gains": gains,
         "holdings": holdings,
         "available_cash": available_cash,
         "tx_count": len(items),
+        "synced_at": format_sync_time(end),
+        "sync_start": start,
+        "warning": warning,
     }

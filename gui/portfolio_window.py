@@ -117,12 +117,20 @@ _HELP_HTML = """
 
 <p><b>Data source.</b> <b>Sync accounts</b> pulls transaction history and
 available cash for new trades from Schwab and/or tastytrade for the accounts
-you tick. Schwab's API only covers the last ~60 days (re-sync regularly, or
-keep an older TOS CSV import as the base). tastytrade accounts are labelled
+you tick. Each sync appends new broker transactions, keyed by Schwab
+<code>activityId</code> or tastytrade <code>id</code>, to
+<code>data/transactions_&lt;acct&gt;.json</code>. The first sync pulls the
+history the account needs, inside Schwab's 364-day limit. Later syncs ask
+only for transactions since that account's last successful sync. If that
+gap is over a year, the sync warns and does not ask Schwab for a window it
+will reject. Positions and returns are computed from that ledger. tastytrade accounts are labelled
 <code>TT &lt;nickname&gt;</code>; Schwab labels look like
-<code>54307060SCHW (LSO)</code>. Parsed events are merged (de-duplicated) into
-<code>data/my_option_events_&lt;acct&gt;.json</code> and
-<code>data/gains_history_&lt;acct&gt;.json</code>.</p>
+<code>54307060SCHW (LSO)</code>.</p>
+
+<p><b>Export for Chat.</b> Tick the accounts, then export positions or
+transactions. Positions writes the live rows and tag exposure. Transactions
+writes the stored ledger rows. Both write one CSV, and every row names its
+account. The transactions export reads the stored ledger and does not sync.</p>
 
 <p><b>Multiple accounts.</b> Each statement is routed to its own account's files
 by the account number in the statement header, so several accounts accumulate
@@ -165,7 +173,9 @@ price at which the whole cycle breaks even. A call struck below it locks in a
 loss if called away.</li>
 <li><b>Blended</b> rows weight each live line by its shares (open puts counted
 as if assigned); Assn/Buy Price there blends only shares actually held. Long
-options are left out — their prices aren't share prices.</li>
+options are left out — their prices aren't share prices. Avg Weekly RoR adds
+the lines' profit and capital, then uses the capital-weighted average of each
+line's own open-to-expiration days.</li>
 </ul>
 <p><b>Qty / Unit.</b> Rows holding shares count shares; option rows count
 contracts (a bought-back put shows the most it had open). A Blended row counts
@@ -277,7 +287,7 @@ class PortfolioWindow(QMainWindow):
         sync_btn.setText("Sync accounts ▾")
         sync_btn.setToolTip(
             "Pull transaction history from Schwab and/or tastytrade for the "
-            "ticked accounts. Schwab covers the last ~60 days.")
+            "ticked accounts. Schwab covers the last 364 days.")
         sync_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         self._sync_menu = QMenu(sync_btn)
         self._sync_menu.aboutToShow.connect(self._build_sync_menu)
@@ -293,9 +303,9 @@ class PortfolioWindow(QMainWindow):
 
         export_btn   = QToolButton()
         export_btn.setText("Export for Chat ▾")
-        export_btn.setToolTip("Write live positions and tag exposure for the "
-                              "ticked accounts to a CSV file, ready to upload "
-                              "to a chat.")
+        export_btn.setToolTip("Write live positions or stored transactions for "
+                              "the ticked accounts to a CSV file, ready to "
+                              "upload to a chat.")
         export_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         self._export_menu = QMenu(export_btn)
         self._export_menu.aboutToShow.connect(self._build_export_menu)
@@ -515,7 +525,8 @@ class PortfolioWindow(QMainWindow):
             self._export_checks.append(box)
 
         menu.addSeparator()
-        menu.addAction("Export…", self._export_selected)
+        menu.addAction("Export positions…", self._export_selected)
+        menu.addAction("Export transactions…", self._export_transactions_selected)
 
     def _ticked_accounts(self) -> list[str]:
         return [b.text() for b in self._export_checks if b.isChecked()]
@@ -532,6 +543,14 @@ class PortfolioWindow(QMainWindow):
                                     "Tick at least one account to export.")
             return
         self._positions_tab.export_for_chat(accounts)
+
+    def _export_transactions_selected(self):
+        accounts = self._ticked_accounts()
+        if not accounts:
+            QMessageBox.information(self, "Export for Chat",
+                                    "Tick at least one account to export.")
+            return
+        self._positions_tab.export_transactions(accounts)
 
     # ── Account selection ─────────────────────────────────────────────────────
     def _activate_account(self, acct: str):
@@ -724,19 +743,8 @@ class PortfolioWindow(QMainWindow):
                                     "A sync is already running.")
             return
 
-        existing = {}
-        for acct in accounts:
-            path = account_store.events_path(acct["label"])
-            if path.exists():
-                try:
-                    from .positions_tab import _load_account_file
-                    events, _, _, _ = _load_account_file(path)
-                    existing[acct["label"]] = events
-                except Exception:
-                    existing[acct["label"]] = []
-
         self._set_status(f"Syncing {len(accounts)} account(s)…")
-        self._sync_worker = _SyncWorker(accounts, existing)
+        self._sync_worker = _SyncWorker(accounts, {})
         self._sync_worker.progress.connect(
             lambda m: self._set_status(m, log=False))
         self._sync_worker.finished_ok.connect(self._on_sync_done)
@@ -745,11 +753,14 @@ class PortfolioWindow(QMainWindow):
 
     def _on_sync_done(self, results: list):
         last = ""
+        warnings = []
         for row in results:
             bundle = row["bundle"]
             # import_sync_bundle emits status_changed → Activity Log only.
             self._positions_tab.import_sync_bundle(
                 bundle, source=row["source"])
+            if bundle.get("warning"):
+                warnings.append(bundle["warning"])
             last = bundle["label"]
         if last:
             self._refresh_accounts(active=last)
@@ -759,6 +770,8 @@ class PortfolioWindow(QMainWindow):
         n = len(results)
         self._set_status(
             f"Synced {n} account(s)." if n else "Sync complete.")
+        if warnings:
+            QMessageBox.warning(self, "Sync accounts", "\n".join(dict.fromkeys(warnings)))
 
     def _on_sync_failed(self, msg: str):
         self._set_status(f"Sync failed: {msg}")

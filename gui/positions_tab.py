@@ -4,7 +4,7 @@ import io
 import json
 import re
 from collections import Counter
-from datetime import date
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 from PyQt6.QtCore import Qt, pyqtSignal, QThread
@@ -18,7 +18,9 @@ from PyQt6.QtWidgets import (
 from core.lso_analyzer import tags_for
 
 from .filedialogs import open_path, save_path
-from .account_store import DEFAULT_ACCT, events_path, keep_unreadable, safe_token, write_json
+from .account_store import (DEFAULT_ACCT, events_path, keep_unreadable,
+                            ledger_path, list_accounts, write_json)
+from .ledger import derive_screens, has_ledger, ingest_sync, load_ledger
 from .sharebook import ShareBook
 
 POSITIONS_FILE   = Path("data/my_option_positions.json")     # legacy cache, rebuilt from events
@@ -330,7 +332,27 @@ class PortfolioTab(QWidget):
             w.wait(3000)
 
     def _read_events(self, acct: str) -> tuple[list[dict], dict]:
-        """Load one account's stored events/outcomes (empty if it has none yet)."""
+        """Load one account's events/outcomes (empty if it has none yet).
+
+        A raw ledger is the source of truth when it exists. The events file
+        is the fallback for an account that has only a statement import.
+        """
+        if has_ledger(acct):
+            path = ledger_path(acct)
+            try:
+                events, outcomes, self._holdings, self._available_cash = (
+                    load_account_book(acct))
+                return events, outcomes
+            except Exception as e:
+                backup = keep_unreadable(path)
+                QMessageBox.warning(
+                    self, "Account file unreadable",
+                    f"{path.name} could not be read ({e}).\n\nA copy was saved as "
+                    f"{backup.name}. The account is shown empty; syncing the "
+                    "account rebuilds it.")
+                self._holdings = {}
+                self._available_cash = None
+                return [], {}
         path = events_path(acct)
         if path.exists():
             try:
@@ -532,10 +554,10 @@ class PortfolioTab(QWidget):
         """Write live positions + tag exposure to a CSV, for uploading to a chat.
 
         ``accounts`` picks which accounts go in (default: the one on screen).
-        Each account gets its own Positions and Tag Exposure sections, its % of
-        Book measured against that account alone; with more than one, a final
-        Tag Exposure section covers them all together. Sections are separated by
-        a blank line — the same shape TOS's own statements use.
+        One Positions table and one Tag Exposure table cover every ticked
+        account; each row names its account. % of Book stays measured against
+        that account alone. With more than one account, a final Tag Exposure
+        section covers them all together.
         """
         accounts = [a for a in (accounts or [self._account]) if a]
         if not accounts:
@@ -543,10 +565,8 @@ class PortfolioTab(QWidget):
             return
 
         # Opens where the last export went — shared by every account.
-        name = (safe_token(accounts[0]) if len(accounts) == 1
-                else f"{len(accounts)}-accounts")
         path = save_path(self, "portfolio", "export_dir", "Export positions for chat",
-                         f"positions-{name}-{date.today()}.csv",
+                         f"positions-{date.today()}.csv",
                          "CSV files (*.csv);;All files (*)")
         if not path:
             return
@@ -557,8 +577,7 @@ class PortfolioTab(QWidget):
                 events, outcomes, holdings = self._events, self._outcomes, self._holdings
             else:
                 try:
-                    events, outcomes, holdings, _ = _load_account_file(
-                        events_path(acct))
+                    events, outcomes, holdings, _ = load_account_book(acct)
                 except Exception:
                     skipped.append(acct)       # unreadable; the account view says why
                     continue
@@ -575,6 +594,57 @@ class PortfolioTab(QWidget):
                f"{len(books)} account(s) to {path}")
         if skipped:
             msg += f" — skipped unreadable: {', '.join(skipped)}"
+        self.status_changed.emit(msg)
+
+    def export_transactions(self, accounts: list[str] | None = None):
+        """Write the stored ledger rows for ``accounts`` to one CSV.
+
+        Same account choice as the positions export. Each stored broker row is
+        one CSV row, with nested fields written as JSON. The file is read from
+        the ledger; it does not sync.
+        """
+        accounts = [a for a in (accounts or [self._account]) if a]
+        if not accounts:
+            QMessageBox.information(self, "Export", "No account to export.")
+            return
+
+        path = save_path(self, "portfolio", "export_dir",
+                         "Export transactions for chat",
+                         f"transactions-{date.today()}.csv",
+                         "CSV files (*.csv);;All files (*)")
+        if not path:
+            return
+
+        books, skipped = [], []
+        for acct in accounts:
+            if not has_ledger(acct):
+                skipped.append(acct)
+                continue
+            try:
+                data = load_ledger(acct)
+            except Exception:
+                skipped.append(acct)
+                continue
+            books.append((acct, data.get("source") or "",
+                          list(data.get("transactions") or [])))
+
+        if not books:
+            QMessageBox.information(
+                self, "Export",
+                "None of the ticked accounts has a stored ledger.")
+            return
+
+        try:
+            with open(path, "w", newline="", encoding="utf-8") as fh:
+                n_rows = write_transactions_export(fh, books)
+        except OSError as e:
+            QMessageBox.warning(self, "Export", f"Could not write {path}:\n{e}")
+            return
+
+        msg = (f"Exported {n_rows} transaction(s) from "
+               f"{len(books)} account(s) to {path}")
+        if skipped:
+            msg += f" — skipped, no ledger: {', '.join(skipped)}"
         self.status_changed.emit(msg)
 
     # ── Live market prices ──────────────────────────────────────────────────────
@@ -724,7 +794,8 @@ class PortfolioTab(QWidget):
         upgraded = 0
         for e in new_events:
             for old in by_uid.get(_event_uid(e), ()):
-                missing = [k for k in ("action", "roll", "close_exp")
+                missing = [k for k in ("action", "roll", "close_exp",
+                                       "time", "effect", "orderId")
                            if k in e and k not in old]
                 if missing:
                     old.update({k: e[k] for k in missing})
@@ -759,6 +830,7 @@ class PortfolioTab(QWidget):
         # A roll shown as one row here and as two legs in an overlapping
         # statement has different uids, so the merge above keeps both.
         added_evs -= _drop_split_roll_duplicates(self._events)
+        added_evs -= _drop_duplicate_assignments(self._events)
 
         self._outcomes.update(new_outcomes)
         if holdings and holdings.get("equities") is not None:
@@ -791,6 +863,11 @@ class PortfolioTab(QWidget):
         # account's statement loads (or creates) that account and merges into it,
         # never discarding the account we were previously viewing.
         target = account or self._account or DEFAULT_ACCT
+        if has_ledger(target):
+            self.status_changed.emit(
+                f"{target}: the transaction ledger is the source of truth; "
+                "a statement import was not applied.")
+            return
         asof = _snapshot_asof(rows, new_events)
         holdings = None
         if asof:
@@ -816,8 +893,43 @@ class PortfolioTab(QWidget):
         self.csv_imported.emit(path, self._account)
 
     def import_sync_bundle(self, bundle: dict, *, source: str = "broker") -> str:
-        """Merge one broker-sync bundle (Schwab or tastytrade); returns a status note."""
+        """Store one broker-sync bundle; returns a status note.
+
+        A bundle that carries the raw ``transactions`` list is appended to
+        that account's ledger, and the screens are rebuilt from the ledger.
+        A bundle without raw rows still merges reshaped events, so an older
+        caller keeps working.
+        """
         target = bundle["label"]
+        if "transactions" in bundle:
+            ledger_source = bundle.get("source") or (
+                "tastytrade" if source == "tastytrade" else "schwab")
+            added, skipped, total = ingest_sync(
+                target, ledger_source, bundle.get("transactions") or [],
+                bundle.get("holdings"), bundle.get("available_cash"),
+                synced_at=bundle.get("synced_at"))
+            if target != self._account:
+                self._account = target
+            self._events, self._outcomes = self._read_events(target)
+            self._save_events()
+            self._rebuild_options_table()
+            opt_rows = self._opt_table.rowCount() + self._closed_table.rowCount()
+            note = (f"{target}: appended {added} new transaction(s), "
+                    f"{total} stored, {opt_rows} cycle(s).")
+            if skipped:
+                note += f" Skipped {skipped} row(s) with no id."
+            if self._available_cash is not None:
+                note += f" Available cash ${self._available_cash:,.0f}."
+            if bundle.get("warning"):
+                note += " " + bundle["warning"]
+            self.status_changed.emit(note)
+            self.account_changed.emit(self._account)
+            from .ledger import derive_gains
+            gains = derive_gains(target)
+            self.sync_finished.emit(self._account, gains)
+            self.tasty_synced.emit(self._account, gains)
+            return note
+
         added, upgraded, _switched = self._merge_events(
             target, bundle["events"], bundle["outcomes"], bundle.get("holdings"))
         if "available_cash" in bundle:
@@ -857,6 +969,7 @@ class PortfolioTab(QWidget):
         self.closed_count_changed.emit(0)
         if self._account:
             events_path(self._account).unlink(missing_ok=True)
+            ledger_path(self._account).unlink(missing_ok=True)
         POSITIONS_FILE.unlink(missing_ok=True)
         STOCKS_FILE.unlink(missing_ok=True)
         SUPERSEDED_FILE.unlink(missing_ok=True)
@@ -1088,47 +1201,125 @@ def _collect_cash_events(rows: list[list[str]]) -> list[dict]:
     return events
 
 
+def _drop_duplicate_assignments(events: list[dict]) -> int:
+    """Drop a date-only assignment buy that repeats a later timed share trade.
+
+    TOS posts the assignment as its own buy, often a day or two before Schwab's
+    trade date for the same shares. The uids differ, so a sync keeps both and
+    the share count doubles. The timed trade is kept and marked assigned, so
+    the put that delivered the shares still closes. Returns how many rows were
+    removed.
+    """
+    drop: set[int] = set()
+    used: set[int] = set()
+    for i, asn in enumerate(events):
+        if (asn.get("kind") != "stock" or asn.get("action") != "BOT"
+                or not asn.get("assigned") or asn.get("time")):
+            continue
+        asn_day = _parse_mdy(asn.get("date", ""))
+        if asn_day is None:
+            continue
+        match = None
+        for j, trade in enumerate(events):
+            if j in used or j == i or trade.get("kind") != "stock":
+                continue
+            if trade.get("action") != "BOT" or not trade.get("time"):
+                continue
+            if trade.get("sym") != asn.get("sym"):
+                continue
+            if abs(float(trade.get("shares") or 0) - float(asn.get("shares") or 0)) > 0.001:
+                continue
+            if abs(float(trade.get("amount") or 0) - float(asn.get("amount") or 0)) > 0.02:
+                continue
+            trade_day = _parse_mdy(trade.get("date", ""))
+            if trade_day is None or trade_day < asn_day:
+                continue
+            if (trade_day - asn_day).days > 3:
+                continue
+            match = j
+            break
+        if match is None:
+            continue
+        drop.add(i)
+        used.add(match)
+        events[match]["assigned"] = True
+    if drop:
+        events[:] = [e for i, e in enumerate(events) if i not in drop]
+    return len(drop)
+
+
 def _drop_split_roll_duplicates(events: list[dict]) -> int:
     """Remove leg pairs that repeat a CALENDAR/DIAGONAL event, in place.
 
     Statements don't agree on how to show a roll: one lists it as a single
     CALENDAR/DIAGONAL row with its net credit, an overlapping one lists the
     same order as its buy-to-close and sell-to-open legs. Their uids differ,
-    so both survive the merge and the roll's premium counts twice. A leg pair
-    is dropped only when it matches a roll's date, symbol, type, quantity,
-    strikes and (when the roll recorded it) to-close expiration, and its
-    amounts add up to the roll's. Returns the number of events removed.
+    so both survive the merge and the roll's premium counts twice. Legs are
+    dropped only when they match a roll's date, symbol, type, strikes and
+    (when the roll recorded it) to-close expiration, their quantities add up
+    to the roll's, and their amounts add up to the roll's. Split fills count
+    toward that sum. Returns the number of events removed.
     """
-    singles: dict[tuple, list[int]] = {}
-    rolls: list[dict] = []
+    rolls: list[tuple[int, dict]] = []
+    legs: list[int] = []
     for i, e in enumerate(events):
         if e.get("kind") != "opt" or "action" not in e:
             continue
         if e.get("roll"):
-            rolls.append(e)
+            rolls.append((i, e))
         elif e.get("close_strike"):
             # A vertical is a roll at one expiration: match it against the
             # same two legs as one, read the way it trades.
-            rolls.append(_normalize_verticals([e])[0])
+            rolls.append((i, _normalize_verticals([e])[0]))
         else:
-            key = (e["date"], e["sym"], e["otype"], e["action"], e["qty"], e["strike"])
-            singles.setdefault(key, []).append(i)
+            legs.append(i)
+
+    def _subsets(indexes: list[int], qty: int) -> list[list[int]]:
+        """Unused legs whose quantities add up to ``qty``."""
+        usable = [i for i in indexes if i not in drop]
+        found: list[list[int]] = []
+
+        def walk(start: int, left: int, chosen: list[int]) -> None:
+            if left == 0:
+                found.append(list(chosen))
+                return
+            for pos in range(start, len(usable)):
+                q = int(events[usable[pos]].get("qty") or 0)
+                if q <= 0 or q > left:
+                    continue
+                chosen.append(usable[pos])
+                walk(pos + 1, left - q, chosen)
+                chosen.pop()
+
+        walk(0, qty, [])
+        return found
 
     drop: set[int] = set()
-    for r in rolls:
+    for _, r in rolls:
         opp = "BOT" if r["action"] == "SOLD" else "SOLD"
-        opens  = singles.get((r["date"], r["sym"], r["otype"], r["action"],
-                              r["qty"], r["strike"]), [])
-        closes = singles.get((r["date"], r["sym"], r["otype"], opp, r["qty"],
-                              r.get("close_strike", r["strike"])), [])
-        pair = next(((a, b) for a in opens if a not in drop
-                     for b in closes if b not in drop
-                     if events[a]["exp"] == r["exp"]
-                     and events[b]["exp"] == r.get("close_exp", events[b]["exp"])
-                     and abs(events[a]["amount"] + events[b]["amount"]
-                             - r["amount"]) < 0.05), None)
-        if pair:
-            drop.update(pair)
+        close_strike = r.get("close_strike", r["strike"])
+        close_exp = r.get("close_exp")
+        opens = [i for i in legs
+                 if events[i]["date"] == r["date"] and events[i]["sym"] == r["sym"]
+                 and events[i]["otype"] == r["otype"] and events[i]["action"] == r["action"]
+                 and events[i]["strike"] == r["strike"] and events[i]["exp"] == r["exp"]]
+        closes = [i for i in legs
+                  if events[i]["date"] == r["date"] and events[i]["sym"] == r["sym"]
+                  and events[i]["otype"] == r["otype"] and events[i]["action"] == opp
+                  and events[i]["strike"] == close_strike
+                  and (close_exp is None or events[i]["exp"] == close_exp)]
+        qty = int(r.get("qty") or 0)
+        matched = None
+        for open_pick in _subsets(opens, qty):
+            for close_pick in _subsets(closes, qty):
+                total = sum(events[i]["amount"] for i in open_pick + close_pick)
+                if abs(total - r["amount"]) < 0.05:
+                    matched = open_pick + close_pick
+                    break
+            if matched:
+                break
+        if matched:
+            drop.update(matched)
 
     if drop:
         events[:] = [e for i, e in enumerate(events) if i not in drop]
@@ -1287,7 +1478,9 @@ def holdings_adjustments(events: list[dict], holdings: dict | None
     asof = max(asof, last)
     book = ShareBook()                          # shares and cost from events
     bought: dict[str, list] = {}                # sym → [outright shares, last buy date]
-    for e in sorted(events, key=lambda e: _parse_mdy(e["date"]) or date.min):
+    for e in sorted(events, key=lambda e: (
+            _parse_mdy(e["date"]) or date.min,
+            _parse_fill_time(e.get("time")) or datetime.min.replace(tzinfo=timezone.utc))):
         if e["kind"] != "stock" or (_parse_mdy(e["date"]) or date.min) > asof:
             continue
         if e["action"] == "BOT" and not e["assigned"]:
@@ -1346,6 +1539,473 @@ def holdings_adjustments(events: list[dict], holdings: dict | None
     return seeded, moved
 
 
+def _parse_fill_time(raw) -> datetime | None:
+    """Schwab ``time`` or tastytrade ``executed-at`` → aware datetime, or None."""
+    if not raw:
+        return None
+    text = str(raw).replace("Z", "+00:00")
+    if re.search(r"[+-]\d{4}$", text):
+        text = text[:-2] + ":" + text[-2:]
+    try:
+        stamp = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if stamp.tzinfo is None:
+        stamp = stamp.replace(tzinfo=timezone.utc)
+    return stamp
+
+
+def _put_is_close(event: dict) -> bool:
+    effect = (event.get("effect") or "").upper()
+    if effect == "CLOSING":
+        return True
+    if effect == "OPENING":
+        return False
+    return event.get("action") == "BOT"
+
+
+def _pairable_put(event: dict) -> bool:
+    return (event.get("kind") == "opt" and event.get("otype") == "PUT"
+            and not event.get("roll") and "action" in event
+            and (event.get("time") or event.get("orderId")))
+
+
+def _pairable_call(event: dict) -> bool:
+    """A short call leg that can belong to a roll stored as separate fills.
+
+    A bought call, or a sale that closes one, is left alone: those are long
+    calls, not the covered calls a roll replaces.
+    """
+    if not (event.get("kind") == "opt" and event.get("otype") == "CALL"
+            and not event.get("roll") and "action" in event
+            and (event.get("time") or event.get("orderId"))):
+        return False
+    effect = (event.get("effect") or "").upper()
+    action = event.get("action")
+    if effect == "OPENING":
+        return action == "SOLD"
+    if effect == "CLOSING":
+        return action == "BOT"
+    return action in ("SOLD", "BOT")
+
+
+def _roll_group_ready(group: list[dict]) -> bool:
+    """True when these legs are one roll: quantities match and the contract changes."""
+    closes = [e for e in group if _put_is_close(e)]
+    opens = [e for e in group if not _put_is_close(e)]
+    if not closes or not opens:
+        return False
+    if sum(int(e.get("qty") or 0) for e in closes) != sum(int(e.get("qty") or 0) for e in opens):
+        return False
+    close_legs = {(e.get("strike"), e.get("exp")) for e in closes}
+    open_legs = {(e.get("strike"), e.get("exp")) for e in opens}
+    # Same strike and expiration on both sides is a round trip, not a roll.
+    return close_legs != open_legs
+
+
+def _order_put_roll_legs(evs: list[dict]) -> list[dict]:
+    """Apply each paired put close before its open.
+
+    Legs pair on the same ticker when they share an order id, or when their
+    fill times are within 1 second. A time window is measured from the first
+    leg, so two rolls more than 1 second apart stay separate. Split fills add
+    up. Events with only a date are left in place.
+    """
+    used: set[int] = set()
+    groups: list[list[int]] = []
+
+    by_order: dict[str, list[int]] = {}
+    for i, event in enumerate(evs):
+        if _pairable_put(event) and event.get("orderId"):
+            by_order.setdefault(str(event["orderId"]), []).append(i)
+    for indexes in by_order.values():
+        group = [evs[i] for i in indexes]
+        if _roll_group_ready(group):
+            groups.append(indexes)
+            used.update(indexes)
+
+    timed = []
+    for i, event in enumerate(evs):
+        if i in used or not _pairable_put(event):
+            continue
+        stamp = _parse_fill_time(event.get("time"))
+        if stamp is not None:
+            timed.append((stamp, i))
+    timed.sort()
+    cursor = 0
+    while cursor < len(timed):
+        start = timed[cursor][0]
+        window = [timed[cursor][1]]
+        cursor += 1
+        while cursor < len(timed) and (timed[cursor][0] - start).total_seconds() <= 1:
+            window.append(timed[cursor][1])
+            cursor += 1
+        group = [evs[i] for i in window]
+        if len(window) > 1 and _roll_group_ready(group):
+            groups.append(window)
+            used.update(window)
+
+    if not groups:
+        return evs
+
+    emit_at = {}
+    members = set()
+    for indexes in groups:
+        ordered = sorted(indexes)
+        closes = [i for i in ordered if _put_is_close(evs[i])]
+        opens = [i for i in ordered if not _put_is_close(evs[i])]
+        emit_at[ordered[0]] = closes + opens
+        members.update(ordered)
+
+    out = []
+    for i, event in enumerate(evs):
+        if i in emit_at:
+            out.extend(evs[j] for j in emit_at[i])
+        elif i not in members:
+            out.append(event)
+    return out
+
+
+def _call_roll_groups(evs: list[dict]) -> list[list[int]]:
+    """Index groups of short-call legs that are one roll.
+
+    Same pairing as puts: one order id, or fill times within 1 second.
+    """
+    used: set[int] = set()
+    groups: list[list[int]] = []
+
+    by_order: dict[str, list[int]] = {}
+    for i, event in enumerate(evs):
+        if _pairable_call(event) and event.get("orderId"):
+            by_order.setdefault(str(event["orderId"]), []).append(i)
+    for indexes in by_order.values():
+        group = [evs[i] for i in indexes]
+        if _roll_group_ready(group):
+            groups.append(indexes)
+            used.update(indexes)
+
+    timed = []
+    for i, event in enumerate(evs):
+        if i in used or not _pairable_call(event):
+            continue
+        stamp = _parse_fill_time(event.get("time"))
+        if stamp is not None:
+            timed.append((stamp, i))
+    timed.sort()
+    cursor = 0
+    while cursor < len(timed):
+        start = timed[cursor][0]
+        window = [timed[cursor][1]]
+        cursor += 1
+        while cursor < len(timed) and (timed[cursor][0] - start).total_seconds() <= 1:
+            window.append(timed[cursor][1])
+            cursor += 1
+        group = [evs[i] for i in window]
+        if len(window) > 1 and _roll_group_ready(group):
+            groups.append(window)
+            used.update(window)
+    return groups
+
+
+def _order_call_roll_legs(evs: list[dict]) -> list[dict]:
+    """Apply each paired call buyback before the sale that replaces it.
+
+    The sale is often stored first. On that order the lots are still covered,
+    so the new calls land on the wrong lot and the later buyback is charged
+    to the lot that held the old ones. Closing first frees the lot that held
+    those calls. Each leg is marked with its roll so the sale can follow the
+    same lots the buyback came off, including when one order spans two lots
+    and a fill is smaller than either lot.
+    """
+    groups = _call_roll_groups(evs)
+    if not groups:
+        return evs
+
+    emit_at = {}
+    members = set()
+    for n, indexes in enumerate(groups):
+        ordered = sorted(indexes)
+        closes = [i for i in ordered if _put_is_close(evs[i])]
+        opens = [i for i in ordered if not _put_is_close(evs[i])]
+        for i in ordered:
+            evs[i]["_call_roll"] = n
+        emit_at[ordered[0]] = closes + opens
+        members.update(ordered)
+
+    out = []
+    for i, event in enumerate(evs):
+        if i in emit_at:
+            out.extend(evs[j] for j in emit_at[i])
+        elif i not in members:
+            out.append(event)
+    return out
+
+
+def _take_call_roll_credit(credit: list, qty: int) -> tuple[list[tuple[dict, int]], int]:
+    """Contracts of a paired call sale, taken from the lots the buyback closed."""
+    out, left = [], qty
+    for item in credit:
+        if left <= 0:
+            break
+        take = min(item[1], left)
+        if take > 0:
+            out.append((item[0], take))
+            item[1] -= take
+            left -= take
+    return out, left
+
+
+def _zero_stock_journal(event: dict, action: str) -> bool:
+    """A share journal Schwab stored at $0: a move, not a purchase or a sale."""
+    return (event.get("kind") == "stock" and event.get("action") == action
+            and not event.get("assigned") and bool(event.get("time"))
+            and abs(float(event.get("amount") or 0)) < 0.005)
+
+
+def _fill_gap_seconds(left: dict, right: dict) -> float | None:
+    a, b = _parse_fill_time(left.get("time")), _parse_fill_time(right.get("time"))
+    if a is None or b is None:
+        return None
+    return abs((a - b).total_seconds())
+
+
+def _drop_internal_share_journals(events: list[dict]) -> None:
+    """Remove a margin-to-cash journal pair, in place.
+
+    Schwab closes the shares on one sub-account and opens the same shares on
+    the other, both at $0 and the same second. Rebuilding that as a sale and a
+    new buy throws away the lot's cost. The pair nets to nothing, so both legs
+    are dropped and the earlier lot stays.
+    """
+    used: set[int] = set()
+    drop: set[int] = set()
+    buys = [(i, e) for i, e in enumerate(events) if _zero_stock_journal(e, "BOT")]
+    for i, sale in enumerate(events):
+        if not _zero_stock_journal(sale, "SOLD"):
+            continue
+        for j, buy in buys:
+            if j in used or buy.get("sym") != sale.get("sym"):
+                continue
+            if abs(float(buy.get("shares") or 0) - float(sale.get("shares") or 0)) > 0.001:
+                continue
+            gap = _fill_gap_seconds(sale, buy)
+            if gap is None or gap > 1:
+                continue
+            drop.update((i, j))
+            used.add(j)
+            break
+    if drop:
+        events[:] = [e for i, e in enumerate(events) if i not in drop]
+
+
+def _journal_books() -> dict[str, list[dict]]:
+    """Each account's events, with internal share journals already dropped."""
+    books: dict[str, list[dict]] = {}
+    for acct in list_accounts():
+        try:
+            raw, _, _, _ = load_account_book(acct)
+        except Exception:
+            continue
+        events = [dict(e) for e in raw]
+        _drop_internal_share_journals(events)
+        books[acct] = events
+    return books
+
+
+def _stock_events_in_order(events: list[dict]) -> list[dict]:
+    stock = [e for e in events if e.get("kind") == "stock"]
+    return [e for _, e in sorted(
+        enumerate(stock),
+        key=lambda item: (
+            _parse_mdy(item[1].get("date", "")) or date.min,
+            _parse_fill_time(item[1].get("time"))
+            or datetime.min.replace(tzinfo=timezone.utc),
+            item[0],
+        ))]
+
+
+def _journal_key(event: dict) -> tuple:
+    return (event.get("sym"), event.get("action"),
+            float(event.get("shares") or 0), event.get("time"))
+
+
+def _carry_cross_account_journal_costs(events: list[dict]) -> None:
+    """Carry a journaled lot's cost onto the account that received the shares.
+
+    An account-to-account journal is a $0 sale in one book and a $0 buy in the
+    other, a second or two apart. The sale is a transfer out, and the buy takes
+    the cost the shares had in the sending account. Stored events are not
+    changed; this runs on the copy the rebuild uses.
+    """
+    books = _journal_books()
+    if len(books) < 2:
+        return
+
+    sales = [(acct, e) for acct, evs in books.items()
+             for e in evs if _zero_stock_journal(e, "SOLD")]
+    buys = [(acct, e) for acct, evs in books.items()
+            for e in evs if _zero_stock_journal(e, "BOT")]
+    sales.sort(key=lambda item: _parse_fill_time(item[1].get("time"))
+               or datetime.min.replace(tzinfo=timezone.utc))
+
+    used: set[int] = set()
+    matches: list[tuple[str, dict, str, dict]] = []
+    for sale_acct, sale in sales:
+        for n, (buy_acct, buy) in enumerate(buys):
+            if n in used or buy_acct == sale_acct:
+                continue
+            if buy.get("sym") != sale.get("sym"):
+                continue
+            if abs(float(buy.get("shares") or 0) - float(sale.get("shares") or 0)) > 0.001:
+                continue
+            gap = _fill_gap_seconds(sale, buy)
+            if gap is None or gap > 2:
+                continue
+            used.add(n)
+            matches.append((sale_acct, sale, buy_acct, buy))
+            break
+    if not matches:
+        return
+
+    carried: dict[tuple, float] = {}
+    transfer_sales: set[tuple] = set()
+    for sale_acct, sale, buy_acct, buy in matches:
+        book = ShareBook()
+        for event in _stock_events_in_order(books[sale_acct]):
+            if event is sale:
+                break
+            key = _journal_key(event)
+            if event.get("action") == "BOT" and key in carried:
+                book.buy(event["sym"], float(event["shares"]), carried[key])
+            else:
+                book.apply(event["sym"], event["action"], float(event["shares"]),
+                           float(event.get("amount") or 0),
+                           bool(event.get("transfer_out")))
+        held = book.shares(sale["sym"])
+        shares = float(sale["shares"])
+        cost = 0.0
+        if held > 0:
+            total = book.pos[sale["sym"]][1]
+            cost = total / held * min(shares, held)
+        carried[_journal_key(buy)] = round(cost, 2)
+        transfer_sales.add(_journal_key(sale))
+        sale["transfer_out"] = True
+        buy["amount"] = -round(cost, 2)
+
+    for event in events:
+        key = _journal_key(event)
+        if key in transfer_sales and _zero_stock_journal(event, "SOLD"):
+            event["transfer_out"] = True
+        elif key in carried and _zero_stock_journal(event, "BOT"):
+            event["amount"] = -carried[key]
+
+
+def _zero_option_transfer(event: dict, action: str) -> bool:
+    """A contract moved at $0: the broker recorded the move, not the cost."""
+    return (event.get("kind") == "opt" and event.get("action") == action
+            and bool(event.get("time"))
+            and abs(float(event.get("amount") or 0)) < 0.005
+            and abs(float(event.get("fees") or 0)) < 0.005)
+
+
+def _option_transfer_key(event: dict) -> tuple:
+    try:
+        strike = f"{float(event.get('strike')):g}"
+    except (TypeError, ValueError):
+        strike = str(event.get("strike") or "")
+    return (event.get("sym"), event.get("otype"), strike, event.get("exp"),
+            event.get("action"), int(event.get("qty") or 0), event.get("time"))
+
+
+def _same_option(left: dict, right: dict) -> bool:
+    return _option_transfer_key({**left, "action": "", "qty": 0, "time": ""})[:4] == \
+        _option_transfer_key({**right, "action": "", "qty": 0, "time": ""})[:4]
+
+
+def _option_events_in_order(events: list[dict], sample: dict) -> list[dict]:
+    rows = [e for e in events if e.get("kind") == "opt" and _same_option(e, sample)]
+    return [e for _, e in sorted(
+        enumerate(rows),
+        key=lambda item: (
+            _parse_mdy(item[1].get("date", "")) or date.min,
+            _parse_fill_time(item[1].get("time"))
+            or datetime.min.replace(tzinfo=timezone.utc),
+            item[0],
+        ))]
+
+
+def _long_option_cost_before(events: list[dict], sale: dict) -> float:
+    """What the open long still cost just before ``sale``, fees included."""
+    qty = 0
+    cost = 0.0
+    for event in _option_events_in_order(events, sale):
+        if event is sale or _option_transfer_key(event) == _option_transfer_key(sale):
+            break
+        n = int(event.get("qty") or 0)
+        if event.get("action") == "BOT":
+            qty += n
+            cost += abs(float(event.get("amount") or 0)) + float(event.get("fees") or 0)
+        elif event.get("action") == "SOLD" and qty:
+            take = min(n, qty)
+            cost *= (qty - take) / qty
+            qty -= take
+    moved = int(sale.get("qty") or 0)
+    if qty <= 0 or moved <= 0:
+        return 0.0
+    return round(cost * min(moved, qty) / qty, 2)
+
+
+def _carry_cross_account_option_costs(events: list[dict]) -> None:
+    """Carry a transferred contract's cost onto the account that received it.
+
+    A tastytrade account transfer is a $0 sale in one book and a $0 buy in the
+    other. The sale closes the sending position at that cost, and the buy
+    opens with it. Stored events are not changed.
+    """
+    books = _journal_books()
+    if len(books) < 2:
+        return
+
+    sales = [(acct, e) for acct, evs in books.items()
+             for e in evs if _zero_option_transfer(e, "SOLD")]
+    buys = [(acct, e) for acct, evs in books.items()
+            for e in evs if _zero_option_transfer(e, "BOT")]
+    sales.sort(key=lambda item: _parse_fill_time(item[1].get("time"))
+               or datetime.min.replace(tzinfo=timezone.utc))
+
+    used: set[int] = set()
+    carried: dict[tuple, float] = {}
+    credited: dict[tuple, float] = {}
+    for sale_acct, sale in sales:
+        for n, (buy_acct, buy) in enumerate(buys):
+            if n in used or buy_acct == sale_acct:
+                continue
+            if not _same_option(sale, buy):
+                continue
+            if int(buy.get("qty") or 0) != int(sale.get("qty") or 0):
+                continue
+            gap = _fill_gap_seconds(sale, buy)
+            if gap is None or gap > 2:
+                continue
+            used.add(n)
+            cost = _long_option_cost_before(books[sale_acct], sale)
+            if cost <= 0:
+                break
+            carried[_option_transfer_key(buy)] = cost
+            credited[_option_transfer_key(sale)] = cost
+            break
+    if not carried and not credited:
+        return
+
+    for event in events:
+        key = _option_transfer_key(event)
+        if key in credited and _zero_option_transfer(event, "SOLD"):
+            event["amount"] = credited[key]
+            event["transfer_out"] = True
+        elif key in carried and _zero_option_transfer(event, "BOT"):
+            event["amount"] = -carried[key]
+
+
 def _reconstruct_wheels(events: list[dict], outcomes: dict[tuple, str],
                         holdings: dict | None = None) -> list[dict]:
     """Group per-symbol events into positions → one display row per position.
@@ -1354,6 +2014,12 @@ def _reconstruct_wheels(events: list[dict], outcomes: dict[tuple, str],
     stock position (their covered calls join it); a bought option to open is a
     long option position of its own.
     """
+    # Work on copies: journal handling rewrites amounts, and the stored book
+    # must stay as the sync wrote it.
+    events = [dict(e) for e in events]
+    _drop_internal_share_journals(events)
+    _carry_cross_account_journal_costs(events)
+    _carry_cross_account_option_costs(events)
     events = _reconcile_holdings(_normalize_verticals(events), holdings)
     # Shares bought outright are shown only once a statement's holdings have
     # been imported: without them, shares moved to another account look held
@@ -1366,7 +2032,21 @@ def _reconstruct_wheels(events: list[dict], outcomes: dict[tuple, str],
 
     cycles: list[dict] = []
     for sym, evs in by_sym.items():
-        evs.sort(key=lambda e: _parse_mdy(e["date"]) or date.min)
+        # Date first, then fill time. A missing time keeps the file order, so a
+        # book that only stored the date rebuilds as it did before.
+        evs = [e for _, e in sorted(
+            enumerate(evs),
+            key=lambda item: (
+                _parse_mdy(item[1]["date"]) or date.min,
+                _parse_fill_time(item[1].get("time"))
+                or datetime.min.replace(tzinfo=timezone.utc),
+                item[0],
+            ))]
+        evs = _order_put_roll_legs(evs)
+        evs = _order_call_roll_legs(evs)
+        # Lots each paired call buyback closed, so the sale that replaces
+        # those calls stays on the same lots.
+        call_roll_credit: dict[int, list] = {}
         # Concurrent short puts on one symbol are separate positions with their
         # own strike, open date and premium, so each gets its own cycle keyed by
         # strike. A roll keeps its strike and stays on the same cycle; a roll
@@ -1386,7 +2066,8 @@ def _reconstruct_wheels(events: list[dict], outcomes: dict[tuple, str],
                  "qty_by_exp": {}, "end_date": None, "shares": 0.0, "total_cost": 0.0,
                  "has_option": False, "has_put": False, "open_qty": 0,
                  "roll_group": None, "qty_known": True, "closed_date": None,
-                 "live_key": key, "stock_qty": 0, "calls": {}}
+                 "live_key": key, "stock_qty": 0, "calls": {},
+                 "call_legs": {}}
             live[key] = c
             mine.append(c)
             cycles.append(c)
@@ -1418,9 +2099,11 @@ def _reconstruct_wheels(events: list[dict], outcomes: dict[tuple, str],
             the cycles that have that leg open, as many contracts each as they
             hold; a new one goes to the cycle whose free contracts match exactly,
             else one with room for all of it, else it is spread over the free
-            contracts. One order often spans lots: with 600 and 200 assigned
-            INTC shares, the 8-lot roll took all 8 calls onto the 600 and left
-            the 200's two "expiring" — uncovered while they were in fact rolled.
+            contracts. A sale that replaces calls just bought back is not placed
+            here: it follows the lots that buyback closed. One order often spans
+            lots: with 600 and 200 assigned INTC shares, the 8-lot roll took all
+            8 calls onto the 600 and left the 200's two "expiring" — uncovered
+            while they were in fact rolled.
             """
             holders = _holders()
             q = e["qty"]
@@ -1614,6 +2297,26 @@ def _reconstruct_wheels(events: list[dict], outcomes: dict[tuple, str],
                             cycle = rolled
                     if cycle is None:
                         cycle = _new(key, e["date"])
+                    elif action == "SOLD":
+                        # Ledger rolls arrive as a close and an open, not one
+                        # diagonal row. The close has already flattened the old
+                        # strike. When that strike's cycle went flat today and
+                        # the new strike is already open, the two are one
+                        # position: carry the old premium onto this line.
+                        donor = next((c for c in live.values()
+                                      if c is not cycle and c["open_qty"] == 0
+                                      and c["shares"] <= 0
+                                      and c["closed_date"] == e["date"]), None)
+                        if donor is not None:
+                            for field in ("premium", "fees",
+                                          "call_premium", "call_fees"):
+                                cycle[field] += donor[field]
+                            opened = _parse_mdy(donor["open_date"])
+                            here = _parse_mdy(cycle["open_date"])
+                            if opened and here and opened < here:
+                                cycle["open_date"] = donor["open_date"]
+                            donor["merged"] = True
+                            _retire(donor["live_key"])
                     cycle["has_option"] = True
                     cycle["has_put"]    = True
                     cycle["premium"]   += e["amount"]
@@ -1691,6 +2394,10 @@ def _reconstruct_wheels(events: list[dict], outcomes: dict[tuple, str],
                                 for k in ("premium", "fees",
                                           "call_premium", "call_fees"):
                                     cycle[k] += old[k]
+                                for leg, slot in old.get("call_legs", {}).items():
+                                    dest = _call_leg(cycle, leg)
+                                    dest["premium"] += slot["premium"]
+                                    dest["fees"] += slot["fees"]
                                 od = _parse_mdy(old["open_date"])
                                 cd = _parse_mdy(cycle["open_date"])
                                 if od and cd and od < cd:
@@ -1701,8 +2408,19 @@ def _reconstruct_wheels(events: list[dict], outcomes: dict[tuple, str],
                     # covers — split by contracts when one order spans lots;
                     # with none assigned it rides the newest cycle.
                     wheel = [c for c in mine if not c.get("long")]
-                    parts = _call_split(e) or [
-                        (wheel[-1] if wheel else _new(e["strike"], e["date"]), e["qty"])]
+                    paired = e.get("_call_roll")
+                    parts = None
+                    if paired is not None and e.get("action") == "SOLD":
+                        credit = call_roll_credit.get(paired) or []
+                        if sum(n for _, n in credit) >= e["qty"]:
+                            parts, _left = _take_call_roll_credit(credit, e["qty"])
+                    if not parts:
+                        parts = _call_split(e) or [
+                            (wheel[-1] if wheel else _new(e["strike"], e["date"]), e["qty"])]
+                    if paired is not None and e.get("action") == "BOT":
+                        credit = call_roll_credit.setdefault(paired, [])
+                        for cycle, n in parts:
+                            credit.append([cycle, n])
                     amt_left, fee_left = e["amount"], e["fees"]
                     for i, (cycle, n) in enumerate(parts):
                         if i == len(parts) - 1:     # last part takes the rounding
@@ -1717,9 +2435,12 @@ def _reconstruct_wheels(events: list[dict], outcomes: dict[tuple, str],
                         # called-away sale can find the cycle that wrote them.
                         if ce.get("action") in ("SOLD", "BOT"):
                             leg = (ce["strike"], ce["exp"])
+                            replaced = []
                             if ce.get("roll") and ce.get("close_exp"):
                                 old = (ce.get("close_strike") or ce["strike"], ce["close_exp"])
-                                cycle["calls"][old] = max(cycle["calls"].get(old, 0) - ce["qty"], 0)
+                                before = cycle["calls"].get(old, 0)
+                                cycle["calls"][old] = max(before - ce["qty"], 0)
+                                replaced.append((old, min(ce["qty"], before), before))
                             elif ce.get("roll") and ce.get("action") == "SOLD":
                                 # Events stored before close_exp was recorded name
                                 # the closing strike at most. Without retiring the
@@ -1739,11 +2460,30 @@ def _reconstruct_wheels(events: list[dict], outcomes: dict[tuple, str],
                                 for old in olds:
                                     if not left:
                                         break
-                                    used = min(cycle["calls"][old], left)
+                                    before = cycle["calls"][old]
+                                    used = min(before, left)
                                     cycle["calls"][old] -= used
+                                    replaced.append((old, used, before))
                                     left -= used
                             signed = -ce["qty"] if ce["action"] == "BOT" else ce["qty"]
-                            cycle["calls"][leg] = max(cycle["calls"].get(leg, 0) + signed, 0)
+                            before_close = cycle["calls"].get(leg, 0)
+                            cycle["calls"][leg] = max(before_close + signed, 0)
+                            slot = cycle["call_legs"].setdefault(
+                                leg, {"premium": 0.0, "fees": 0.0})
+                            slot["premium"] += ce["amount"]
+                            slot["fees"] += ce["fees"]
+                            if ce.get("_call_roll") is not None and ce["action"] == "BOT":
+                                pending = cycle.setdefault("_roll_pending", {})
+                                item = pending.get(leg)
+                                if item is None:
+                                    pending[leg] = {"closed": ce["qty"],
+                                                    "before": before_close}
+                                else:
+                                    item["closed"] += ce["qty"]
+                            for old, used, before in replaced:
+                                _carry_call_cash(cycle, old, leg, used, before)
+                            if ce.get("_call_roll") is not None and ce["action"] == "SOLD":
+                                _carry_paired_roll(cycle, leg, ce["qty"])
                         cycle["has_option"] = True
                         cycle["premium"]   += ce["amount"]
                         cycle["fees"]      += ce["fees"]
@@ -1765,6 +2505,12 @@ def _reconstruct_wheels(events: list[dict], outcomes: dict[tuple, str],
                         at_strike = [c for c in live.values()
                                      if c["put_strike"] and
                                      abs(float(c["put_strike"]) - px) < 0.005]
+                        want_exp = e.get("assign_exp")
+                        if want_exp:
+                            same_exp = [c for c in at_strike
+                                        if c.get("put_exp") == want_exp]
+                            if same_exp:
+                                at_strike = same_exp
                         cycle = next((c for c in at_strike if c.get("open_qty", 0) > 0),
                                      at_strike[0] if at_strike else None)
                         if cycle is None:
@@ -1832,6 +2578,7 @@ def _reconstruct_wheels(events: list[dict], outcomes: dict[tuple, str],
                                 moved = round(cycle[k] * share, 2)
                                 stock[k] += moved
                                 cycle[k] -= moved
+                            _move_call_leg_share(cycle, stock, share)
                             if cycle["open_qty"] == 0:
                                 # The last of the puts joined the shares; this
                                 # row has nothing left to describe.
@@ -1852,13 +2599,32 @@ def _reconstruct_wheels(events: list[dict], outcomes: dict[tuple, str],
                             and cycle["stages"][-1:] != ["Exercised"]:
                         cycle["stages"].append("Assigned" if e["assigned"] else "Bought")
                 else:  # SOLD
-                    cycle = _sale_holder(e)
                     if e.get("transfer_out"):
-                        cycle = next((c for c in _holders() if c.get("bought")), cycle)
-                        if cycle is not None and cycle["shares"] > 0:
-                            # Moved, not sold: out at cost, no gain or loss.
-                            q = min(e["shares"], cycle["shares"])
-                            e = {**e, "amount": cycle["total_cost"] / cycle["shares"] * q}
+                        # Shares that left are not always on one bought lot.
+                        # Take them from bought lots first, then from any
+                        # other lot still holding the symbol.
+                        left = float(e["shares"])
+                        holders = sorted(
+                            _holders(),
+                            key=lambda c: (0 if c.get("bought") else 1))
+                        for cycle in holders:
+                            if left <= 0.0001:
+                                break
+                            shares, total_cost = cycle["shares"], cycle["total_cost"]
+                            if shares <= 0:
+                                continue
+                            q = min(left, shares)
+                            avg = total_cost / shares
+                            cycle["total_cost"] = total_cost - avg * q
+                            cycle["shares"] = shares - q
+                            cycle["stages"].append("Transferred out")
+                            cycle["end_date"] = e["date"]
+                            if cycle["shares"] <= 0.0001:
+                                cycle["shares"] = 0
+                                _retire(cycle["live_key"])
+                            left -= q
+                        continue
+                    cycle = _sale_holder(e)
                     if cycle is None:
                         continue
                     if e["assigned"] and e["shares"]:
@@ -1887,8 +2653,10 @@ def _reconstruct_wheels(events: list[dict], outcomes: dict[tuple, str],
 
     # Only wheel cycles (those with at least one option leg) belong here;
     # pure stock buys/sells live in the Long Stock Positions table.
-    rows = [_cycle_to_row(c, outcomes) for c in cycles
-            if (c["has_option"] or c.get("bought")) and not c.get("merged")]
+    rows = []
+    for c in cycles:
+        if (c["has_option"] or c.get("bought")) and not c.get("merged"):
+            rows.extend(_holding_rows(c, outcomes))
     return rows + _blended_rows(rows)
 
 
@@ -1956,6 +2724,201 @@ def _long_option_row(c: dict) -> dict:
         "_shares":    0.0,
         "_capital":   capital,
     }
+
+
+def _call_leg(cycle: dict, leg: tuple) -> dict:
+    return cycle.setdefault("call_legs", {}).setdefault(
+        leg, {"premium": 0.0, "fees": 0.0})
+
+
+def _carry_call_cash(cycle: dict, old: tuple, new: tuple,
+                     closed: int, before: int) -> None:
+    """Move the closed contracts' call cash from the leg a roll replaced."""
+    if closed <= 0 or before <= 0:
+        return
+    slot = cycle.get("call_legs", {}).get(old)
+    if not slot:
+        return
+    share = min(closed, before) / before
+    moved_p = slot["premium"] * share
+    moved_f = slot["fees"] * share
+    slot["premium"] -= moved_p
+    slot["fees"] -= moved_f
+    dest = _call_leg(cycle, new)
+    dest["premium"] += moved_p
+    dest["fees"] += moved_f
+
+
+def _carry_paired_roll(cycle: dict, new: tuple, qty: int) -> None:
+    """Carry a ledger roll's closed-call cash onto the calls that replaced them.
+
+    The buyback is applied first, so the old leg already holds its credit and
+    the buyback debit. One roll can sell more than one new expiration; each
+    sale takes its share of that closed cash.
+    """
+    pending = cycle.get("_roll_pending")
+    if not pending or qty <= 0:
+        return
+    left = qty
+    for old, item in pending.items():
+        if left <= 0:
+            break
+        if "left_q" not in item:
+            slot = cycle.get("call_legs", {}).get(old) or {
+                "premium": 0.0, "fees": 0.0}
+            share = (item["closed"] / item["before"]) if item["before"] else 0.0
+            item["pool_p"] = slot["premium"] * share
+            item["pool_f"] = slot["fees"] * share
+            item["left_p"] = item["pool_p"]
+            item["left_f"] = item["pool_f"]
+            item["left_q"] = item["closed"]
+            if old in cycle.get("call_legs", {}):
+                cycle["call_legs"][old]["premium"] -= item["pool_p"]
+                cycle["call_legs"][old]["fees"] -= item["pool_f"]
+        take = min(left, item["left_q"])
+        if take <= 0:
+            continue
+        if take == item["left_q"]:
+            moved_p, moved_f = item["left_p"], item["left_f"]
+        else:
+            moved_p = item["pool_p"] * take / item["closed"]
+            moved_f = item["pool_f"] * take / item["closed"]
+        item["left_p"] -= moved_p
+        item["left_f"] -= moved_f
+        item["left_q"] -= take
+        dest = _call_leg(cycle, new)
+        dest["premium"] += moved_p
+        dest["fees"] += moved_f
+        left -= take
+    if all(item.get("left_q", item["closed"]) <= 0 for item in pending.values()):
+        cycle.pop("_roll_pending", None)
+
+
+def _move_call_leg_share(src: dict, dst: dict, share: float) -> None:
+    """Move part of each call leg's cash when a partial assignment splits a cycle."""
+    for leg, slot in list(src.get("call_legs", {}).items()):
+        moved_p = round(slot["premium"] * share, 2)
+        moved_f = round(slot["fees"] * share, 2)
+        dest = _call_leg(dst, leg)
+        dest["premium"] += moved_p
+        dest["fees"] += moved_f
+        slot["premium"] -= moved_p
+        slot["fees"] -= moved_f
+
+
+def _open_call_legs(c: dict) -> list[tuple]:
+    """Open calls on a holding, as (expiration date, strike, expiration, contracts)."""
+    today = date.today()
+    legs = []
+    for (strike, exp), qty in c.get("calls", {}).items():
+        when = _parse_mdy(exp)
+        if qty > 0 and when and when >= today:
+            legs.append((when, strike, exp, int(qty)))
+    legs.sort(key=lambda item: (item[0], float(item[1])))
+    return legs
+
+
+def _holding_rows(c: dict, outcomes: dict[tuple, str]) -> list[dict]:
+    """One holding row, or one row per call expiration when a strike is split."""
+    row = _cycle_to_row(c, outcomes)
+    if row.get("status") != "Holding" or c.get("shares", 0) <= 0:
+        return [row]
+    legs = _open_call_legs(c)
+    by_strike: dict[str, set] = {}
+    for _, strike, exp, _ in legs:
+        by_strike.setdefault(strike, set()).add(exp)
+    if not any(len(exps) > 1 for exps in by_strike.values()):
+        return [row]
+    return _split_holding_calls(c, row, legs)
+
+
+def _split_holding_calls(c: dict, row: dict, legs: list[tuple]) -> list[dict]:
+    """Share lines for each open call expiration, with that line's call premium."""
+    shares = float(c["shares"])
+    covered = sum(qty * 100 for _, _, _, qty in legs)
+    pieces = [(strike, exp, qty * 100, (strike, exp))
+              for _, strike, exp, qty in legs]
+    leftover = shares - covered
+    if leftover > 0.5:
+        pieces.append(("", "uncovered", leftover, None))
+    # A call count above the shares stays on the lines; the share total does not grow.
+    if covered > shares + 0.5 and pieces:
+        scale = shares / covered
+        pieces = [(k, exp, qty * scale, leg) for k, exp, qty, leg in pieces]
+
+    put_prem = c["premium"] - c.get("call_premium", 0.0)
+    put_fees = c["fees"] - c.get("call_fees", 0.0)
+    open_keys = {leg for *_, leg in pieces if leg is not None}
+    legs_cash = c.get("call_legs") or {}
+    open_prem = sum(legs_cash.get(leg, {}).get("premium", 0.0) for leg in open_keys)
+    open_fees = sum(legs_cash.get(leg, {}).get("fees", 0.0) for leg in open_keys)
+    rest_prem = c.get("call_premium", 0.0) - open_prem
+    rest_fees = c.get("call_fees", 0.0) - open_fees
+
+    out = []
+    prem_left = round(c["premium"], 2)
+    fee_left = round(c["fees"], 2)
+    call_left = c.get("call_premium", 0.0)
+    call_fee_left = c.get("call_fees", 0.0)
+    cost_left = c["total_cost"]
+    stock_left = c.get("stock_pnl", 0.0)
+    for i, (strike, exp, qty, leg) in enumerate(pieces):
+        last = i == len(pieces) - 1
+        weight = qty / shares if shares else 0.0
+        leg_cash = legs_cash.get(leg, {}) if leg is not None else {}
+        if last:
+            prem = prem_left
+            fees = fee_left
+            call_prem = call_left
+            call_fees = call_fee_left
+            cost = cost_left
+            stock_pnl = stock_left
+        else:
+            call_prem = leg_cash.get("premium", 0.0) + rest_prem * weight
+            call_fees = leg_cash.get("fees", 0.0) + rest_fees * weight
+            prem = round(put_prem * weight + call_prem, 2)
+            fees = round(put_fees * weight + call_fees, 2)
+            cost = c["total_cost"] * weight
+            stock_pnl = c.get("stock_pnl", 0.0) * weight
+            prem_left = round(prem_left - prem, 2)
+            fee_left = round(fee_left - fees, 2)
+            call_left -= call_prem
+            call_fee_left -= call_fees
+            cost_left -= cost
+            stock_left -= stock_pnl
+        line = dict(row)
+        line["qty"] = f"{qty:g}"
+        line["unit"] = _unit("shares", qty)
+        line["strike"] = strike
+        line["expiration"] = exp
+        line["premium"] = f"{prem:.2f}"
+        line["fees"] = f"{fees:.2f}"
+        line["_itm_side"] = "C" if exp not in ("", "uncovered") else ""
+        assn = cost / qty if qty else 0.0
+        put_net = (prem - fees) - (call_prem - call_fees)
+        basis = (cost - put_net) / qty if qty else 0.0
+        recovery = basis - (call_prem - call_fees) / qty if qty else 0.0
+        line["assn_price"] = f"{assn:.2f}"
+        line["cost_basis"] = f"{basis:.2f}"
+        line["recovery"] = f"{recovery:.2f}"
+        line["_basis"] = basis
+        line["_recovery"] = recovery
+        line["_shares"] = qty
+        line["_capital"] = cost
+        total_pnl = prem + stock_pnl - fees
+        line["_pnl"] = total_pnl
+        close_d = _parse_mdy(exp) if exp not in ("", "uncovered") else None
+        open_d = _parse_mdy(c["open_date"])
+        ror_end = close_d or date.today()
+        days_ror = (ror_end - open_d).days if open_d else 0
+        line["_days_ror"] = days_ror
+        if cost > 0 and days_ror > 0 and not c.get("pre_history"):
+            line["weekly_ror"] = (
+                f"{(total_pnl / cost) * (7 / days_ror) * 100:.2f}%")
+        else:
+            line["weekly_ror"] = ""
+        out.append(line)
+    return out
 
 
 def _cycle_to_row(c: dict, outcomes: dict[tuple, str]) -> dict:
@@ -2045,6 +3008,8 @@ def _cycle_to_row(c: dict, outcomes: dict[tuple, str]) -> dict:
     # its removal days later, if at all), so its date would sit here as if the
     # shares were still covered. Past its expiration it's over. With no call
     # open the shares are uncovered — capital is still at work through today.
+    # The same strike at more than one expiration is split onto its own lines
+    # after this row is built.
     # A bought-back cycle ended the day it went flat (the Closed tab's "Ended").
     exp_cell = end_str or ""
     # Strike follows the same leg as Expiration: on held shares that is the
@@ -2146,7 +3111,34 @@ def _cycle_to_row(c: dict, outcomes: dict[tuple, str]) -> dict:
         "_recovery":  recovery,
         "_shares":    shares_eq,
         "_capital":   capital,
+        "_pnl":       total_pnl,
+        "_days_ror":  days_ror,
     }
+
+
+def _blended_ror(live: list[dict]) -> str:
+    """Avg Weekly RoR for the lines a blended row summarizes.
+
+    Profit and capital are added, then the rate uses the same formula as one
+    line: profit ÷ capital × 7 ÷ days. The days are the capital-weighted
+    average of each line's own open-to-expiration span, because the lines do
+    not share an open date or an expiration.
+    """
+    capital = 0.0
+    pnl = 0.0
+    weighted_days = 0.0
+    for r in live:
+        cap = float(r.get("_capital") or 0.0)
+        days = float(r.get("_days_ror") or 0.0)
+        if cap <= 0 or days <= 0 or not r.get("weekly_ror"):
+            return "—"
+        capital += cap
+        pnl += float(r.get("_pnl") or 0.0)
+        weighted_days += days * cap
+    if capital <= 0 or weighted_days <= 0:
+        return "—"
+    days = weighted_days / capital
+    return f"{(pnl / capital) * (7 / days) * 100:.2f}%"
 
 
 def _blended_rows(rows: list[dict]) -> list[dict]:
@@ -2191,7 +3183,7 @@ def _blended_rows(rows: list[dict]) -> list[dict]:
             "status":     "Blended",
             "weeks_held": "—",
             "fees":       f"{sum(float(r['fees']) for r in live):.2f}",
-            "weekly_ror": "—",
+            "weekly_ror": _blended_ror(live),
             # Assn Price blends only the shares actually held; basis and
             # recovery blend everything, as if the open puts were assigned too.
             "assn_price": f"{assn:.2f}" if assn is not None else "",
@@ -2218,6 +3210,7 @@ def _load_account_file(path: Path) -> tuple[list[dict], dict, dict, float | None
     outcomes = {_outcome_unkey(k): v for k, v in data.get("outcomes", {}).items()}
     events = data.get("events", [])
     _drop_split_roll_duplicates(events)
+    _drop_duplicate_assignments(events)
     cash = data.get("available_cash")
     try:
         available_cash = None if cash is None else float(cash)
@@ -2226,9 +3219,24 @@ def _load_account_file(path: Path) -> tuple[list[dict], dict, dict, float | None
     return events, outcomes, data.get("holdings", {}), available_cash
 
 
-_EXPORT_HEADER = ["Symbol", "Qty", "Unit", "Strike", "Capital", "Pct of Book",
-                  "Premium", "Expiration", "Status", "Assn/Buy Price",
-                  "Basis", "Recovery", "Tags"]
+def load_account_book(acct: str) -> tuple[list[dict], dict, dict, float | None]:
+    """(events, outcomes, holdings, available_cash) for one account.
+
+    Prefers the raw ledger and derives the reshaped events the screens use.
+    Falls back to the events file when no ledger has been stored yet.
+    """
+    if has_ledger(acct):
+        events, outcomes, holdings, cash = derive_screens(acct)
+        events = list(events)
+        _drop_split_roll_duplicates(events)
+        _drop_duplicate_assignments(events)
+        return events, outcomes, holdings, cash
+    return _load_account_file(events_path(acct))
+
+
+_EXPORT_HEADER = ["Account", "Symbol", "Qty", "Unit", "Strike", "Capital",
+                  "Pct of Book", "Premium", "Expiration", "Status",
+                  "Assn/Buy Price", "Basis", "Recovery", "Tags"]
 _EXPORT_FIELDS = ["symbol", "qty", "unit", "strike", "capital", "capital_pct",
                   "premium", "expiration", "status", "assn_price",
                   "cost_basis", "recovery", "tags"]
@@ -2241,16 +3249,13 @@ def _export_num(s: str) -> str:
     return s.replace("$", "").replace(",", "").replace("%", "").strip()
 
 
-def _write_exposure(w, title: str, exp: dict) -> None:
-    w.writerow([title, f"{exp.get('total', 0.0):.0f}", "at risk"])
-    w.writerow([])
-    w.writerow(["Tag", "Capital", "Pct of Book"])
+def _write_exposure_rows(w, acct: str, exp: dict) -> None:
+    w.writerow([acct, "", f"{exp.get('total', 0.0):.0f}", "at risk"])
     for t, c, pct in exp.get("by_tag", []):
-        w.writerow([t, f"{c:.0f}", f"{pct:.1f}"])
-    w.writerow([])
-    w.writerow(["Note", "Tags overlap, so Pct of Book sums past 100%"])
+        w.writerow([acct, t, f"{c:.0f}", f"{pct:.1f}"])
     if exp.get("untagged"):
-        w.writerow(["Not in durable-tags.json", ", ".join(exp["untagged"])])
+        w.writerow([acct, "Not in durable-tags.json",
+                    ", ".join(exp["untagged"]), ""])
 
 
 def write_chat_export(fh, books: list[tuple[str, list[dict]]]) -> int:
@@ -2259,37 +3264,117 @@ def write_chat_export(fh, books: list[tuple[str, list[dict]]]) -> int:
     ``rows`` are _reconstruct_wheels() output. Live positions only — exposure
     counts nothing else, so the on-screen range filter can't change them.
     Numbers are written bare (no $, no %, no thousands separators) so they
-    arrive as numbers rather than strings. Returns the live positions written.
+    arrive as numbers rather than strings. Every data row names its account.
+    Returns the live positions written.
     """
     w = csv.writer(fh)
     n_live = 0
     all_live: list[dict] = []
-    for i, (acct, rows) in enumerate(books):
+    exposures: list[tuple[str, dict]] = []
+    w.writerow(["Positions", str(date.today())])
+    w.writerow([])
+    w.writerow(_EXPORT_HEADER)
+    for acct, rows in books:
+        label = acct or "account"
         rows = [dict(r) for r in rows]          # annotation writes into them
         exp = _annotate_tags_and_capital(rows)
         live = sorted((r for r in rows if r["status"] in _LIVE_STATUSES),
                       key=_row_sort_key)
         all_live += live
         n_live += len(live)
-        if i:
-            w.writerow([])
-            w.writerow([])
-        w.writerow(["Positions", acct or "account", str(date.today())])
-        w.writerow([])
-        w.writerow(_EXPORT_HEADER)
+        exposures.append((label, exp))
         for r in live:
-            w.writerow([_export_num(str(r.get(f, ""))) if f in _EXPORT_NUMERIC
-                        else str(r.get(f, "")) for f in _EXPORT_FIELDS])
-        w.writerow([])
-        _write_exposure(w, "Tag Exposure", exp)
+            w.writerow([label] + [
+                _export_num(str(r.get(f, ""))) if f in _EXPORT_NUMERIC
+                else str(r.get(f, "")) for f in _EXPORT_FIELDS])
+
+    w.writerow([])
+    w.writerow(["Tag Exposure"])
+    w.writerow([])
+    w.writerow(["Account", "Tag", "Capital", "Pct of Book"])
+    for label, exp in exposures:
+        _write_exposure_rows(w, label, exp)
+    w.writerow([])
+    w.writerow(["Note", "Tags overlap, so Pct of Book sums past 100%"])
 
     if len(books) > 1:
         combined = _annotate_tags_and_capital([dict(r) for r in all_live])
         w.writerow([])
+        w.writerow(["Tag Exposure (all " + str(len(books)) + " accounts)"])
         w.writerow([])
-        _write_exposure(w, "Tag Exposure (all " + str(len(books)) + " accounts)",
-                        combined)
+        w.writerow(["Account", "Tag", "Capital", "Pct of Book"])
+        _write_exposure_rows(
+            w, "all " + str(len(books)) + " accounts", combined)
+        w.writerow([])
+        w.writerow(["Note", "Tags overlap, so Pct of Book sums past 100%"])
     return n_live
+
+
+# Stored broker field order. Schwab and tastytrade keep their own names, so a
+# mixed file has both sets; a cell is blank when that broker did not store it.
+_TX_SCHWAB_FIELDS = [
+    "activityId", "time", "tradeDate", "settlementDate", "type", "status",
+    "description", "netAmount", "orderId", "positionId", "qualifiedDividend",
+    "subAccount", "accountNumber", "transferItems",
+]
+_TX_TASTY_FIELDS = [
+    "id", "executed-at", "created-at", "transaction-date", "transaction-type",
+    "transaction-sub-type", "action", "symbol", "underlying-symbol",
+    "instrument-type", "description", "quantity", "price", "value",
+    "value-effect", "net-value", "net-value-effect", "commission",
+    "commission-effect", "clearing-fees", "clearing-fees-effect",
+    "regulatory-fees", "regulatory-fees-effect",
+    "proprietary-index-option-fees", "proprietary-index-option-fees-effect",
+    "is-estimated-fee", "currency", "exchange", "destination-venue",
+    "order-id", "exec-id", "account-number",
+]
+
+
+def _tx_export_cell(value) -> str:
+    """One stored field as CSV text. Nested rows stay JSON."""
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (dict, list)):
+        return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+    return str(value)
+
+
+def _tx_export_fields(books: list[tuple[str, str, list[dict]]]) -> list[str]:
+    known = []
+    seen = set()
+    for name in (*_TX_SCHWAB_FIELDS, *_TX_TASTY_FIELDS):
+        if name not in seen:
+            known.append(name)
+            seen.add(name)
+    extra = sorted({
+        key for _acct, _source, rows in books for row in rows
+        for key in row if key not in seen
+    })
+    return known + extra
+
+
+def write_transactions_export(fh, books: list[tuple[str, str, list[dict]]]) -> int:
+    """Write stored ledger rows for ``books`` [(account, source, rows), …].
+
+    One file, one row per stored transaction, account named on every row.
+    Field names and values are the ones the ledger stored. Returns the rows
+    written.
+    """
+    w = csv.writer(fh)
+    fields = _tx_export_fields(books)
+    w.writerow(["Transactions", str(date.today())])
+    w.writerow([])
+    w.writerow(["Account", "Source", *fields])
+    n = 0
+    for acct, source, rows in books:
+        label = acct or "account"
+        for row in rows:
+            w.writerow([label, source] + [
+                _tx_export_cell(row.get(name)) for name in fields])
+            n += 1
+    return n
 
 
 def _annotate_tags_and_capital(rows: list[dict]) -> dict:

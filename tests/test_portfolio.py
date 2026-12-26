@@ -9,6 +9,7 @@ touched. Each case here is a bug that shipped once.
 """
 import csv
 import io
+import json
 import os
 import shutil
 import tempfile
@@ -210,6 +211,31 @@ class PnlChart(_InTempDir):
         self.assertEqual({str(d): round(v, 2) for d, v in by_day.items()},
                          {"2026-03-20": 199.74, "2026-01-12": 0.0})
 
+    def test_same_day_assignment_is_the_sale_basis(self):
+        # LSO SPXU: assigned at 42.50 and sold the same trade date. The ledger
+        # lists the sale first, so a date-only walk realized the whole proceeds.
+        trades = [
+            {"date": "2026-05-04", "action": "SOLD", "symbol": "SPXU",
+             "shares": 100.0, "amount": 4174.11, "fees": 0.0,
+             "time": "2026-05-04T14:17:43+0000"},
+            {"date": "2026-05-04", "action": "BOT", "symbol": "SPXU",
+             "shares": 100.0, "amount": -4250.0, "fees": 0.0,
+             "time": "2026-05-02T09:10:43+0000", "assigned": True},
+        ]
+        data = g._blank_history()
+        data["stk_trades"] = trades
+        view = g.prepared(data, None)
+        by_day = g._stock_realized_by_date(view)
+        self.assertEqual(round(by_day[date(2026, 5, 4)], 2), -75.89)
+
+        # No clock: the sale still must not run ahead of the assignment.
+        for trade in trades:
+            trade.pop("time", None)
+        data["stk_trades"] = trades
+        view = g.prepared(data, None)
+        by_day = g._stock_realized_by_date(view)
+        self.assertEqual(round(by_day[date(2026, 5, 4)], 2), -75.89)
+
     def test_weekly_relative_range_counts_back_from_the_last_trade(self):
         wk = g._weekly_allocated_ror(self.view, 7, None, None)
         self.assertLessEqual(wk["weeks"][-1].date(), date(2026, 3, 20))
@@ -290,6 +316,27 @@ class Positions(_InTempDir):
         self.assertEqual(r["lifecycle"], "Long call → Exercised → Holding")
         self.assertEqual((r["assn_price"], r["cost_basis"]), ("20.00", "23.01"))
 
+    def test_roll_into_an_open_strike_keeps_the_old_premium(self):
+        # LSO ASTS: the 54s rolled up to the 55s while the 55s were still open.
+        # The close and the open are separate ledger legs.
+        ev = [
+            {"sym": "ASTS", "date": "10/05/2026", "kind": "opt", "otype": "PUT",
+             "amount": 210.0, "fees": 0.06, "strike": "54", "exp": "12/31/2099",
+             "qty": 5, "action": "SOLD", "roll": False},
+            {"sym": "ASTS", "date": "10/05/2026", "kind": "opt", "otype": "PUT",
+             "amount": 325.0, "fees": 0.07, "strike": "55", "exp": "12/31/2099",
+             "qty": 5, "action": "SOLD", "roll": False},
+            {"sym": "ASTS", "date": "10/14/2026", "kind": "opt", "otype": "PUT",
+             "amount": -5925.0, "fees": 0.06, "strike": "54", "exp": "12/31/2099",
+             "qty": 5, "action": "BOT", "roll": False},
+            {"sym": "ASTS", "date": "10/14/2026", "kind": "opt", "otype": "PUT",
+             "amount": 6875.0, "fees": 0.20, "strike": "55", "exp": "12/31/2099",
+             "qty": 5, "action": "SOLD", "roll": False},
+        ]
+        rows = [r for r in p._reconstruct_wheels(ev, {}) if r["status"] != "Blended"]
+        self.assertEqual([(r["status"], r["strike"], r["qty"], r["premium"]) for r in rows],
+                         [("Open", "55", "10", "1485.00")])
+
     def test_partial_diagonal_leaves_the_rest_at_the_old_strike(self):
         ev = [{"sym": "X", "date": "06/01/2026", "kind": "opt", "otype": "PUT",
                "amount": 400.0, "fees": 0.0, "strike": "130", "exp": "12/18/2026",
@@ -346,6 +393,23 @@ def _put(d, q, exp, amt, strike="50", action="SOLD", roll=False, close_exp=None)
 
 class PutQuantities(unittest.TestCase):
     """Contract counts the Positions tab must get right without a statement row."""
+
+    def test_blended_ror_combines_profit_capital_and_weighted_days(self):
+        rows = [
+            {"symbol": "ASTS", "status": "Holding", "qty": "1000",
+             "unit": "shares", "premium": "10685.00", "fees": "3.71",
+             "assn_price": "55.00", "weekly_ror": "0.99%",
+             "_basis": 46.09, "_recovery": 44.32, "_shares": 1000.0,
+             "_capital": 55000.0, "_pnl": 10681.29, "_days_ror": 137},
+            {"symbol": "ASTS", "status": "Open", "qty": "2",
+             "unit": "contracts", "premium": "550.00", "fees": "0.25",
+             "assn_price": "", "weekly_ror": "1.58%",
+             "_basis": 24.25, "_recovery": 24.25, "_shares": 200.0,
+             "_capital": 5400.0, "_pnl": 549.75, "_days_ror": 45},
+        ]
+        blended = p._blended_rows(rows)
+        self.assertEqual(len(blended), 1)
+        self.assertEqual(blended[0]["weekly_ror"], "1.01%")
 
     def _open(self, events):
         return [(r["opened"], r["qty"], r["_capital"]) for r in p._reconstruct_wheels(events, {})
@@ -456,6 +520,34 @@ class HeldSharesShowTheirCall(unittest.TestCase):
                 self.assertEqual(row["assn_price"], "22.00")
 
 
+class SameStrikeCallExpirationsSplit(unittest.TestCase):
+    """One strike at two expirations is two holding lines, not the nearer date.
+
+    LSO RUN: 2,000 shares covered by 18 of the 9 call expiring 01/08 and 2 of
+    the 9 call expiring 01/15. One nearest-expiration row hid the later calls.
+    """
+
+    def test_same_strike_at_two_expirations_keeps_each_calls_premium(self):
+        events = [
+            _put("01/05/2026", 20, "01/09/2026", 2000.0, strike="11"),
+            {"sym": "Q", "date": "01/10/2026", "kind": "stock", "action": "BOT",
+             "shares": 2000.0, "amount": -22000.0, "fees": 0.0, "assigned": True},
+            _call("01/12/2026", 18, "01/08/2099", 180.0, "9"),
+            _call("01/12/2026", 2, "01/15/2099", 44.0, "9"),
+        ]
+        rows = [r for r in p._reconstruct_wheels(events, {})
+                if r["status"] == "Holding"]
+        self.assertEqual(
+            [(r["qty"], r["strike"], r["expiration"], r["premium"]) for r in rows],
+            [("1800", "9", "01/08/2099", "1980.00"),
+             ("200", "9", "01/15/2099", "244.00")])
+        self.assertEqual(sum(float(r["qty"]) for r in rows), 2000.0)
+        self.assertAlmostEqual(sum(float(r["premium"]) for r in rows), 2224.00)
+        # Put premium is split by shares; each line keeps its own call credit.
+        self.assertEqual(rows[0]["cost_basis"], rows[1]["cost_basis"])
+        self.assertNotEqual(rows[0]["recovery"], rows[1]["recovery"])
+
+
 class CallsSpanningTwoLots(unittest.TestCase):
     """One call order can cover shares from two assignments.
 
@@ -504,6 +596,103 @@ class CallsSpanningTwoLots(unittest.TestCase):
                                + 20)         # 2 of the 8-lot roll
 
 
+def _timed_call(day, action, qty, strike, exp, amount, **extra):
+    event = {"sym": "Q", "date": day, "kind": "opt", "otype": "CALL",
+             "amount": amount, "fees": 0.0, "strike": strike, "exp": exp,
+             "qty": qty, "action": action, "roll": False}
+    event.update(extra)
+    return event
+
+
+class CallRollStaysOnItsLot(unittest.TestCase):
+    """A ledger roll is a sale and a buyback. Both belong on the lot that held the calls.
+
+    The sale is stored first. At that moment every lot is still covered, so the
+    old rebuild gave the new calls to one lot and the buyback to the lot that
+    actually held the old calls.
+    """
+
+    def _assigned(self, day, shares, strike):
+        return {"sym": "Q", "date": day, "kind": "stock", "action": "BOT",
+                "shares": float(shares), "amount": -shares * float(strike),
+                "fees": 0.0, "assigned": True}
+
+    def test_sale_listed_before_the_buyback_follows_the_lot_that_held_the_calls(self):
+        events = [
+            _put("01/05/2026", 6, "01/09/2026", 600.0, strike="13"),
+            _put("01/06/2026", 20, "01/09/2026", 2000.0, strike="11"),
+            self._assigned("01/10/2026", 600, "13"),
+            self._assigned("01/10/2026", 2000, "11"),
+            _timed_call("01/12/2026", "SOLD", 6, "11", "12/31/2099", 918.0,
+                        time="2026-01-12T15:00:00+0000", effect="OPENING", orderId="1"),
+            _timed_call("01/20/2026", "SOLD", 20, "7.5", "01/23/2026", 120.0,
+                        time="2026-01-20T15:00:00+0000", effect="OPENING", orderId="2"),
+            # Sale stored before the buyback, as the broker ledger lists it.
+            _timed_call("01/21/2026", "SOLD", 20, "8", "12/31/2099", 320.0,
+                        time="2026-01-21T15:00:00+0000", effect="OPENING", orderId="3"),
+            _timed_call("01/21/2026", "BOT", 20, "7.5", "01/23/2026", -160.0,
+                        time="2026-01-21T15:00:00+0000", effect="CLOSING", orderId="3"),
+        ]
+        rows = {r["qty"]: r for r in p._reconstruct_wheels(events, {})
+                if r["status"] == "Holding"}
+        self.assertEqual((rows["600"]["strike"], rows["600"]["expiration"]),
+                         ("11", "12/31/2099"))
+        self.assertEqual((rows["2000"]["strike"], rows["2000"]["expiration"]),
+                         ("8", "12/31/2099"))
+        self.assertAlmostEqual(float(rows["600"]["premium"]), 600.0 + 918.0)
+        self.assertAlmostEqual(float(rows["2000"]["premium"]),
+                               2000.0 + 120.0 + 320.0 - 160.0)
+
+    def test_small_sale_fills_stay_with_the_lots_the_buyback_closed(self):
+        events = [
+            _put("01/05/2026", 4, "01/09/2026", 400.0, strike="9"),
+            _put("01/06/2026", 10, "01/09/2026", 1000.0, strike="5"),
+            self._assigned("01/10/2026", 400, "9"),
+            self._assigned("01/10/2026", 1000, "5"),
+            _timed_call("01/12/2026", "SOLD", 4, "2.5", "01/16/2026", 24.0,
+                        time="2026-01-12T15:00:00+0000", effect="OPENING", orderId="1"),
+            _timed_call("01/13/2026", "SOLD", 10, "2.5", "01/16/2026", 50.0,
+                        time="2026-01-13T15:00:00+0000", effect="OPENING", orderId="2"),
+            # Each sale fill is smaller than either lot. Room on the first lot
+            # must not pull a fill that closed the other lot's calls.
+            _timed_call("01/16/2026", "SOLD", 2, "3", "12/31/2099", 4.0,
+                        time="2026-01-16T15:00:00+0000", effect="OPENING", orderId="3"),
+            _timed_call("01/16/2026", "BOT", 2, "2.5", "01/16/2026", -4.0,
+                        time="2026-01-16T15:00:00+0000", effect="CLOSING", orderId="3"),
+            _timed_call("01/16/2026", "SOLD", 2, "3", "12/31/2099", 4.0,
+                        time="2026-01-16T15:00:00+0000", effect="OPENING", orderId="3"),
+            _timed_call("01/16/2026", "BOT", 2, "2.5", "01/16/2026", -4.0,
+                        time="2026-01-16T15:00:00+0000", effect="CLOSING", orderId="3"),
+            _timed_call("01/16/2026", "SOLD", 2, "3", "12/31/2099", 4.0,
+                        time="2026-01-16T15:00:00+0000", effect="OPENING", orderId="3"),
+            _timed_call("01/16/2026", "BOT", 2, "2.5", "01/16/2026", -4.0,
+                        time="2026-01-16T15:00:00+0000", effect="CLOSING", orderId="3"),
+            _timed_call("01/16/2026", "SOLD", 2, "3", "12/31/2099", 4.0,
+                        time="2026-01-16T15:00:00+0000", effect="OPENING", orderId="3"),
+            _timed_call("01/16/2026", "BOT", 2, "2.5", "01/16/2026", -4.0,
+                        time="2026-01-16T15:00:00+0000", effect="CLOSING", orderId="3"),
+            _timed_call("01/16/2026", "SOLD", 2, "3", "12/31/2099", 4.0,
+                        time="2026-01-16T15:00:00+0000", effect="OPENING", orderId="3"),
+            _timed_call("01/16/2026", "BOT", 2, "2.5", "01/16/2026", -4.0,
+                        time="2026-01-16T15:00:00+0000", effect="CLOSING", orderId="3"),
+            _timed_call("01/16/2026", "SOLD", 2, "3", "12/31/2099", 4.0,
+                        time="2026-01-16T15:00:00+0000", effect="OPENING", orderId="3"),
+            _timed_call("01/16/2026", "BOT", 2, "2.5", "01/16/2026", -4.0,
+                        time="2026-01-16T15:00:00+0000", effect="CLOSING", orderId="3"),
+            _timed_call("01/16/2026", "SOLD", 2, "3", "12/31/2099", 4.0,
+                        time="2026-01-16T15:00:00+0000", effect="OPENING", orderId="3"),
+            _timed_call("01/16/2026", "BOT", 2, "2.5", "01/16/2026", -4.0,
+                        time="2026-01-16T15:00:00+0000", effect="CLOSING", orderId="3"),
+        ]
+        rows = {r["qty"]: r for r in p._reconstruct_wheels(events, {})
+                if r["status"] == "Holding"}
+        self.assertEqual(rows["400"]["expiration"], "12/31/2099")
+        self.assertEqual(rows["1000"]["expiration"], "12/31/2099")
+        # 4 contracts closed on the 400 and 10 on the 1000. Each roll nets to zero.
+        self.assertAlmostEqual(float(rows["400"]["premium"]), 400.0 + 24.0)
+        self.assertAlmostEqual(float(rows["1000"]["premium"]), 1000.0 + 50.0)
+
+
 class Storage(_InTempDir):
     def test_vertical_and_its_split_legs_count_once(self):
         rows = list(csv.reader(io.StringIO(
@@ -514,6 +703,29 @@ class Storage(_InTempDir):
         events = p._collect_cash_events(rows)
         self.assertEqual(p._drop_split_roll_duplicates(events), 2)
         self.assertEqual(len(events), 1)
+
+    def test_split_roll_fills_are_dropped_against_the_combined_row(self):
+        roll = {"sym": "WULF", "date": "11/04/2026", "kind": "opt", "otype": "PUT",
+                "amount": 360.0, "fees": 0.0, "strike": "14", "exp": "11/27/2026",
+                "qty": 40, "action": "SOLD", "roll": True, "close_exp": "11/20/2026"}
+        legs = [
+            {"sym": "WULF", "date": "11/04/2026", "kind": "opt", "otype": "PUT",
+             "amount": -530.0, "fees": 0.0, "strike": "14", "exp": "11/20/2026",
+             "qty": 2, "action": "BOT", "roll": False},
+            {"sym": "WULF", "date": "11/04/2026", "kind": "opt", "otype": "PUT",
+             "amount": -6360.0, "fees": 0.0, "strike": "14", "exp": "11/20/2026",
+             "qty": 24, "action": "BOT", "roll": False},
+            {"sym": "WULF", "date": "11/04/2026", "kind": "opt", "otype": "PUT",
+             "amount": -3710.0, "fees": 0.0, "strike": "14", "exp": "11/20/2026",
+             "qty": 14, "action": "BOT", "roll": False},
+            {"sym": "WULF", "date": "11/04/2026", "kind": "opt", "otype": "PUT",
+             "amount": 10960.0, "fees": 0.0, "strike": "14", "exp": "11/27/2026",
+             "qty": 40, "action": "SOLD", "roll": False},
+        ]
+        # 10960 - 530 - 6360 - 3710 = 360, the roll's net credit.
+        events = [roll, *legs]
+        self.assertEqual(p._drop_split_roll_duplicates(events), 4)
+        self.assertEqual(events, [roll])
 
     def test_unreadable_account_file_is_kept_before_anything_overwrites_it(self):
         from gui.account_store import events_path
@@ -582,16 +794,80 @@ class ChatExport(_InTempDir):
         one = self._export(tab, [ACCT])
         both = self._export(tab, [ACCT, other])
 
-        self.assertEqual([r[1] for r in both if r and r[0] == "Positions"],
-                         [ACCT, other])
-        live = [r for r in one if len(r) == 13 and r[0] != "Symbol"]
+        self.assertEqual(one[0][0], "Positions")
+        self.assertEqual(both[0][0], "Positions")
+        self.assertEqual(one[2][0], "Account")
+        self.assertEqual(both[2][:2], ["Account", "Symbol"])
+        live = [r for r in one if len(r) == 14 and r[0] == ACCT]
         self.assertTrue(live)
-        self.assertEqual(len([r for r in both if len(r) == 13 and r[0] != "Symbol"]),
-                         2 * len(live))
-        single = next(float(r[1]) for r in one if r and r[0] == "Tag Exposure")
-        combined = next(float(r[1]) for r in both
-                        if r and r[0].startswith("Tag Exposure (all"))
+        both_live = [r for r in both if len(r) == 14 and r[0] in (ACCT, other)]
+        self.assertEqual({r[0] for r in both_live}, {ACCT, other})
+        self.assertEqual(len(both_live), 2 * len(live))
+        single = next(float(r[2]) for r in one
+                      if len(r) == 4 and r[0] == ACCT and r[3] == "at risk")
+        combined = next(float(r[2]) for r in both
+                        if len(r) == 4 and r[0].startswith("all ")
+                        and r[3] == "at risk")
         self.assertAlmostEqual(combined, 2 * single, delta=1)   # written as whole $
+
+
+class TransactionsExport(_InTempDir):
+    def _export(self, tab, accounts):
+        out = Path(self.tmp) / "transactions.csv"
+        QFileDialog.getSaveFileName = staticmethod(lambda *a, **k: (str(out), ""))
+        tab.export_transactions(accounts)
+        return list(csv.reader(io.StringIO(out.read_text())))
+
+    def test_writes_stored_rows_for_the_ticked_accounts(self):
+        from gui.ledger import append_transactions
+        from gui.schwab_import import account_label as schwab_label
+        from gui.tasty_import import account_label as tasty_label
+
+        schwab = schwab_label("54307060")
+        tasty = tasty_label("5WJ53303", "LSO")
+        other = schwab_label("11112222")
+        append_transactions(schwab, "schwab", _SCHWAB_TXNS)
+        append_transactions(tasty, "tastytrade", _TT_TXNS)
+        append_transactions(other, "schwab", _SCHWAB_TXNS[:1])
+
+        p.PortfolioTab._refresh_market_prices = lambda self: None
+        tab = p.PortfolioTab()
+        rows = self._export(tab, [schwab, tasty])
+
+        self.assertEqual(rows[0][0], "Transactions")
+        self.assertEqual(rows[2][:3], ["Account", "Source", "activityId"])
+        self.assertIn("transferItems", rows[2])
+        self.assertIn("transaction-type", rows[2])
+        data = [r for r in rows[3:] if r and r[0] in (schwab, tasty, other)]
+        self.assertEqual({r[0] for r in data}, {schwab, tasty})
+        self.assertEqual(sum(1 for r in data if r[0] == schwab), len(_SCHWAB_TXNS))
+        self.assertEqual(sum(1 for r in data if r[0] == tasty), len(_TT_TXNS))
+
+        header = rows[2]
+        schwab_row = next(r for r in data if r[0] == schwab)
+        stored = dict(zip(header, schwab_row))
+        self.assertEqual(stored["Source"], "schwab")
+        self.assertEqual(stored["activityId"], str(_SCHWAB_TXNS[0]["activityId"]))
+        self.assertEqual(stored["description"], _SCHWAB_TXNS[0]["description"])
+        self.assertEqual(json.loads(stored["transferItems"]),
+                         _SCHWAB_TXNS[0]["transferItems"])
+
+        tasty_row = next(r for r in data if r[0] == tasty)
+        stored_tt = dict(zip(header, tasty_row))
+        self.assertEqual(stored_tt["Source"], "tastytrade")
+        self.assertEqual(stored_tt["id"], str(_TT_TXNS[0]["id"]))
+        self.assertEqual(stored_tt["transaction-type"], "Trade")
+        self.assertEqual(stored_tt["activityId"], "")
+
+    def test_positions_export_still_writes_live_rows(self):
+        tab = self._import_positions()
+        out = Path(self.tmp) / "positions.csv"
+        QFileDialog.getSaveFileName = staticmethod(lambda *a, **k: (str(out), ""))
+        tab.export_for_chat([ACCT])
+        rows = list(csv.reader(io.StringIO(out.read_text())))
+        self.assertEqual(rows[0][0], "Positions")
+        self.assertEqual(rows[2][:2], ["Account", "Symbol"])
+        self.assertTrue(any(r and r[0] == ACCT for r in rows[3:]))
 
 
 class ShareBookTests(unittest.TestCase):
@@ -867,6 +1143,40 @@ class SchwabImport(_InTempDir):
         put = next(r for r in rows if r["symbol"] == "MRVL")
         self.assertEqual(put["status"], "Expired")
 
+    def test_sync_end_date_is_current_time_not_midnight(self):
+        """A date end is midnight UTC, which drops the whole trading day."""
+        from datetime import datetime, timezone
+        from gui.schwab_import import fetch_account_bundle
+
+        class _Resp:
+            def __init__(self, data):
+                self._data = data
+            def raise_for_status(self):
+                pass
+            def json(self):
+                return self._data
+
+        class _Client:
+            class Account:
+                class Fields:
+                    POSITIONS = "positions"
+            def __init__(self):
+                self.end_date = "unset"
+            def get_transactions(self, account_hash, start_date=None, end_date=None):
+                self.end_date = end_date
+                return _Resp([])
+            def get_account(self, account_hash, fields=None):
+                return _Resp({"securitiesAccount": {
+                    "positions": [], "currentBalances": {}}})
+
+        client = _Client()
+        before = datetime.now(timezone.utc)
+        fetch_account_bundle(client, "54307060", "hash")
+        after = datetime.now(timezone.utc)
+        self.assertIsInstance(client.end_date, datetime)
+        self.assertGreaterEqual(client.end_date, before)
+        self.assertLessEqual(client.end_date, after)
+
     def test_available_cash_field_priority(self):
         from core.schwab_client import available_cash_from_balances
         # Margin CSP BP beats generic availableFunds.
@@ -895,6 +1205,683 @@ class SchwabImport(_InTempDir):
                 "cash-balance": "15139.87",
             }),
             15139.87)
+
+    def test_assignment_marks_the_earlier_share_trade(self):
+        from gui.schwab_import import events_from_transactions
+        items = [
+            {
+                "time": "2026-11-05T15:00:00+0000",
+                "tradeDate": "2026-11-05T15:00:00+0000",
+                "type": "TRADE", "status": "VALID",
+                "description": "SOLD PUT",
+                "transferItems": [{
+                    "instrument": {
+                        "assetType": "OPTION",
+                        "symbol": "KTOS  261204P00043000",
+                        "underlyingSymbol": "KTOS", "putCall": "PUT",
+                        "strikePrice": 43.0,
+                        "expirationDate": "2026-12-04T21:00:00.000Z",
+                    },
+                    "amount": -4.0, "cost": 1696.0, "positionEffect": "OPENING",
+                }],
+            },
+            {
+                "time": "2026-11-19T07:41:31+0000",
+                "tradeDate": "2026-11-19T05:00:00+0000",
+                "type": "TRADE", "status": "VALID",
+                "description": "KRATOS DEFENSE",
+                "transferItems": [{
+                    "instrument": {"assetType": "EQUITY", "symbol": "KTOS"},
+                    "amount": 400.0, "cost": -17200.0, "positionEffect": "OPENING",
+                }],
+            },
+            {
+                "time": "2026-11-19T07:52:25+0000",
+                # tradeDate is a later midnight stamp; pairing must use time.
+                "tradeDate": "2026-11-20T05:00:00+0000",
+                "type": "RECEIVE_AND_DELIVER", "status": "VALID",
+                "description": "Removed due to Assignment PUT KRATOS $43 EXP 12/04/26",
+                "transferItems": [{
+                    "instrument": {
+                        "assetType": "OPTION",
+                        "symbol": "KTOS  261204P00043000",
+                        "underlyingSymbol": "KTOS", "putCall": "PUT",
+                        "strikePrice": 43.0,
+                        "expirationDate": "2026-12-04T21:00:00.000Z",
+                    },
+                    "amount": 4.0, "cost": 0.0, "positionEffect": "CLOSING",
+                }],
+            },
+        ]
+        events, outcomes = events_from_transactions(items)
+        buy = next(e for e in events if e["kind"] == "stock")
+        self.assertTrue(buy["assigned"])
+        self.assertEqual(buy["assign_exp"], "12/04/2026")
+        self.assertEqual(outcomes[("KTOS", "12/04/2026", "43", "PUT")], "Assigned")
+        rows = p._reconstruct_wheels(events, outcomes, None)
+        hold = next(r for r in rows if r["symbol"] == "KTOS" and r["status"] == "Holding")
+        self.assertEqual(hold["premium"], "1696.00")
+        self.assertTrue(hold["lifecycle"].startswith("Put → Assigned"))
+        self.assertFalse(any(r["status"] == "Assigned" for r in rows))
+
+    def test_expiration_does_not_mark_a_share_trade(self):
+        from gui.schwab_import import events_from_transactions
+        items = [
+            {
+                "time": "2026-11-19T07:41:31+0000",
+                "tradeDate": "2026-11-19T05:00:00+0000",
+                "type": "TRADE", "status": "VALID",
+                "description": "KRATOS DEFENSE",
+                "transferItems": [{
+                    "instrument": {"assetType": "EQUITY", "symbol": "KTOS"},
+                    "amount": 400.0, "cost": -17200.0, "positionEffect": "OPENING",
+                }],
+            },
+            {
+                "time": "2026-11-19T07:52:25+0000",
+                "tradeDate": "2026-11-19T05:00:00+0000",
+                "type": "RECEIVE_AND_DELIVER", "status": "VALID",
+                "description": "Removed due to Expiration PUT KRATOS $43 EXP 12/04/26",
+                "transferItems": [{
+                    "instrument": {
+                        "assetType": "OPTION",
+                        "symbol": "KTOS  261204P00043000",
+                        "underlyingSymbol": "KTOS", "putCall": "PUT",
+                        "strikePrice": 43.0,
+                        "expirationDate": "2026-12-04T21:00:00.000Z",
+                    },
+                    "amount": 4.0, "cost": 0.0, "positionEffect": "CLOSING",
+                }],
+            },
+        ]
+        events, _ = events_from_transactions(items)
+        buy = next(e for e in events if e["kind"] == "stock")
+        self.assertFalse(buy["assigned"])
+
+    def test_two_matching_share_trades_stay_unmarked(self):
+        from gui.schwab_import import events_from_transactions
+        buy = {
+            "type": "TRADE", "status": "VALID", "description": "KRATOS DEFENSE",
+            "transferItems": [{
+                "instrument": {"assetType": "EQUITY", "symbol": "KTOS"},
+                "amount": 400.0, "cost": -17200.0, "positionEffect": "OPENING",
+            }],
+        }
+        items = [
+            dict(buy, time="2026-11-19T07:40:00+0000",
+                 tradeDate="2026-11-19T05:00:00+0000"),
+            dict(buy, time="2026-11-19T07:41:31+0000",
+                 tradeDate="2026-11-19T05:00:00+0000"),
+            {
+                "time": "2026-11-19T07:52:25+0000",
+                "tradeDate": "2026-11-19T05:00:00+0000",
+                "type": "RECEIVE_AND_DELIVER", "status": "VALID",
+                "description": "Removed due to Assignment PUT KRATOS $43 EXP 12/04/26",
+                "transferItems": [{
+                    "instrument": {
+                        "assetType": "OPTION",
+                        "symbol": "KTOS  261204P00043000",
+                        "underlyingSymbol": "KTOS", "putCall": "PUT",
+                        "strikePrice": 43.0,
+                        "expirationDate": "2026-12-04T21:00:00.000Z",
+                    },
+                    "amount": 4.0, "cost": 0.0, "positionEffect": "CLOSING",
+                }],
+            },
+        ]
+        events, _ = events_from_transactions(items)
+        buys = [e for e in events if e["kind"] == "stock"]
+        self.assertEqual(len(buys), 2)
+        self.assertTrue(all(not e["assigned"] for e in buys))
+
+
+def _timed_put(sym, day, action, qty, strike, exp, amount, **extra):
+    event = {"sym": sym, "date": day, "kind": "opt", "otype": "PUT",
+             "amount": amount, "fees": 0.0, "strike": strike, "exp": exp,
+             "qty": qty, "action": action, "roll": False}
+    event.update(extra)
+    return event
+
+
+class PutRollPairing(_InTempDir):
+    def test_schwab_keeps_time_effect_and_order(self):
+        from gui.schwab_import import events_from_transactions
+        item = {
+            "time": "2026-12-14T20:10:33+0000",
+            "tradeDate": "2026-12-14T05:00:00+0000",
+            "orderId": 55,
+            "type": "TRADE", "status": "VALID",
+            "transferItems": [{
+                "instrument": {
+                    "assetType": "OPTION", "symbol": "ASTS  261224P00027000",
+                    "underlyingSymbol": "ASTS", "putCall": "PUT",
+                    "strikePrice": 27.0, "expirationDate": "2026-12-24T21:00:00.000Z",
+                },
+                "amount": 2.0, "cost": -788.0, "positionEffect": "CLOSING",
+            }],
+        }
+        events, _ = events_from_transactions([item])
+        self.assertEqual(events[0]["time"], "2026-12-14T20:10:33+0000")
+        self.assertEqual(events[0]["effect"], "CLOSING")
+        self.assertEqual(events[0]["orderId"], "55")
+        self.assertEqual(events[0]["date"], "12/14/2026")
+
+    def test_tastytrade_keeps_executed_at(self):
+        from gui.tasty_import import events_from_transactions
+        events, _ = events_from_transactions(_TT_TXNS)
+        self.assertEqual(events[0]["time"], "2026-12-07T15:39:54.916Z")
+        self.assertEqual(events[0]["effect"], "OPENING")
+
+    def test_open_then_close_keeps_the_later_expiration(self):
+        events = [
+            _timed_put("RIOT", "12/15/2026", "SOLD", 8, "18", "12/31/2026", 1832.0,
+                 time="2026-12-15T17:50:36+0000", effect="OPENING", orderId="1"),
+            _timed_put("RIOT", "12/15/2026", "BOT", 8, "18", "12/18/2026", -1528.0,
+                 time="2026-12-15T17:50:36+0000", effect="CLOSING", orderId="1"),
+        ]
+        rows = p._reconstruct_wheels(events, {}, None)
+        live = next(r for r in rows if r["symbol"] == "RIOT" and r["status"] == "Open")
+        self.assertEqual(live["expiration"], "12/31/2026")
+        self.assertEqual(live["qty"], "8")
+
+    def test_split_closes_add_up_and_share_the_order(self):
+        events = [
+            _timed_put("RIOT", "12/14/2026", "BOT", 1, "18", "12/18/2026", -188.0,
+                 time="2026-12-14T20:12:39+0000", effect="CLOSING", orderId="9"),
+            _timed_put("RIOT", "12/14/2026", "SOLD", 21, "18", "12/24/2026", 4347.0,
+                 time="2026-12-14T20:12:40+0000", effect="OPENING", orderId="9"),
+            _timed_put("RIOT", "12/14/2026", "BOT", 20, "18", "12/18/2026", -3760.0,
+                 time="2026-12-14T20:12:39+0000", effect="CLOSING", orderId="9"),
+        ]
+        # Seed the short that the roll closes.
+        events.insert(0, _timed_put("RIOT", "12/11/2026", "SOLD", 21, "18", "12/18/2026", 4000.0))
+        rows = p._reconstruct_wheels(events, {}, None)
+        live = next(r for r in rows if r["symbol"] == "RIOT" and r["status"] == "Open")
+        self.assertEqual(live["expiration"], "12/24/2026")
+        self.assertEqual(live["qty"], "21")
+
+    def test_two_strikes_more_than_a_second_apart_stay_separate(self):
+        events = [
+            _timed_put("RIOT", "12/11/2026", "SOLD", 8, "18", "12/18/2026", 1000.0),
+            _timed_put("RIOT", "12/11/2026", "SOLD", 7, "19", "12/24/2026", 1000.0),
+            _timed_put("RIOT", "12/15/2026", "SOLD", 8, "18", "12/31/2026", 1832.0,
+                 time="2026-12-15T17:50:36+0000", effect="OPENING", orderId="18"),
+            _timed_put("RIOT", "12/15/2026", "BOT", 8, "18", "12/18/2026", -1528.0,
+                 time="2026-12-15T17:50:36+0000", effect="CLOSING", orderId="18"),
+            _timed_put("RIOT", "12/15/2026", "SOLD", 7, "19", "01/08/2027", 2275.0,
+                 time="2026-12-15T17:55:35+0000", effect="OPENING", orderId="19"),
+            _timed_put("RIOT", "12/15/2026", "BOT", 7, "19", "12/24/2026", -2086.0,
+                 time="2026-12-15T17:55:35+0000", effect="CLOSING", orderId="19"),
+        ]
+        rows = [r for r in p._reconstruct_wheels(events, {}, None)
+                if r["symbol"] == "RIOT" and r["status"] == "Open"]
+        by_strike = {r["strike"]: r for r in rows}
+        self.assertEqual(by_strike["18"]["expiration"], "12/31/2026")
+        self.assertEqual(by_strike["18"]["qty"], "8")
+        self.assertEqual(by_strike["19"]["expiration"], "01/08/2027")
+        self.assertEqual(by_strike["19"]["qty"], "7")
+
+    def test_same_contract_round_trip_stays_closed(self):
+        events = [
+            _timed_put("SOUN", "10/19/2026", "SOLD", 5, "4.5", "10/23/2026", 25.0,
+                 time="2026-10-19T15:00:00+0000", effect="OPENING", orderId="3"),
+            _timed_put("SOUN", "10/19/2026", "BOT", 5, "4.5", "10/23/2026", -25.0,
+                 time="2026-10-19T15:00:01+0000", effect="CLOSING", orderId="4"),
+        ]
+        rows = p._reconstruct_wheels(events, {}, None)
+        put = next(r for r in rows if r["symbol"] == "SOUN")
+        self.assertEqual(put["status"], "Closed")
+
+    def test_date_only_book_still_rebuilds(self):
+        events = [
+            _timed_put("ASTS", "11/16/2026", "SOLD", 2, "27", "12/24/2026", 500.0),
+            _timed_put("ASTS", "12/14/2026", "SOLD", 2, "27", "12/31/2026", 854.0),
+            _timed_put("ASTS", "12/14/2026", "BOT", 2, "27", "12/24/2026", -788.0),
+        ]
+        rows = p._reconstruct_wheels(events, {}, None)
+        live = next(r for r in rows if r["symbol"] == "ASTS" and r["status"] == "Open")
+        # No clock and no order id: the old same-day order still applies.
+        self.assertEqual(live["expiration"], "12/24/2026")
+
+    def test_resync_fills_in_time_on_a_stored_event(self):
+        p.PortfolioTab._refresh_market_prices = lambda self: None
+        tab = p.PortfolioTab()
+        stored = _timed_put("ASTS", "12/14/2026", "SOLD", 2, "27", "12/31/2026", 854.0)
+        tab._account = ACCT
+        tab._events = [stored]
+        tab._outcomes = {}
+        fresh = dict(stored, time="2026-12-14T20:10:33+0000",
+                     effect="OPENING", orderId="7")
+        tab._merge_events(ACCT, [fresh], {})
+        self.assertEqual(tab._events[0]["time"], "2026-12-14T20:10:33+0000")
+        self.assertEqual(tab._events[0]["orderId"], "7")
+        self.assertEqual(len(tab._events), 1)
+
+
+class ShareCountFixes(_InTempDir):
+    def test_receive_and_deliver_close_is_a_sale(self):
+        from gui.schwab_import import events_from_transactions
+        events, _ = events_from_transactions([{
+            "activityId": 1,
+            "time": "2026-06-10T16:13:14+0000",
+            "tradeDate": "2026-06-10T16:13:14+0000",
+            "type": "RECEIVE_AND_DELIVER",
+            "status": "VALID",
+            "description": "JOURNAL",
+            "netAmount": 0.0,
+            "transferItems": [{
+                "instrument": {"assetType": "EQUITY", "symbol": "IBM"},
+                "amount": -20.0,
+                "cost": 0.0,
+                "positionEffect": "CLOSING",
+            }],
+        }])
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["action"], "SOLD")
+        self.assertEqual(events[0]["shares"], 20.0)
+
+    def test_date_only_assignment_does_not_stay_beside_the_later_trade(self):
+        assignment = {"sym": "RUN", "date": "11/24/2026", "kind": "stock",
+                      "action": "BOT", "shares": 2000.0, "amount": -22000.0,
+                      "fees": 0.0, "assigned": True}
+        trade = {"sym": "RUN", "date": "11/25/2026", "kind": "stock",
+                 "action": "BOT", "shares": 2000.0, "amount": -22000.0,
+                 "fees": 0.0, "assigned": False,
+                 "time": "2026-11-25T06:59:38+0000"}
+        events = [assignment, trade]
+        self.assertEqual(p._drop_duplicate_assignments(events), 1)
+        self.assertEqual(events, [trade])
+        self.assertTrue(trade["assigned"])
+
+    def test_transfer_out_reduces_every_lot_that_left(self):
+        events = [
+            {"sym": "SOUN", "date": "06/05/2026", "kind": "stock", "action": "BOT",
+             "shares": 500.0, "amount": -3950.0, "fees": 0.0, "assigned": False},
+            {"sym": "SOUN", "date": "06/10/2026", "kind": "stock", "action": "BOT",
+             "shares": 500.0, "amount": 0.0, "fees": 0.0, "assigned": False},
+            {"sym": "SOUN", "date": "06/10/2026", "kind": "stock", "action": "BOT",
+             "shares": 500.0, "amount": 0.0, "fees": 0.0, "assigned": False},
+        ]
+        holdings = {"asof": "06/30/2026", "equities": {}}
+        rows = p._reconstruct_wheels(events, {}, holdings)
+        held = sum(float(r["qty"]) for r in rows
+                   if r["symbol"] == "SOUN" and r["status"] == "Holding")
+        self.assertEqual(held, 0.0)
+
+    def test_same_day_journal_keeps_shares_the_later_buy_replaced(self):
+        events = [
+            {"sym": "SERV", "date": "05/18/2026", "kind": "stock", "action": "BOT",
+             "shares": 400.0, "amount": -3206.0, "fees": 0.0, "assigned": False,
+             "time": "2026-05-18T14:44:53+0000"},
+            {"sym": "SERV", "date": "06/10/2026", "kind": "stock", "action": "SOLD",
+             "shares": 400.0, "amount": 0.0, "fees": 0.0, "assigned": False,
+             "time": "2026-06-10T16:15:24+0000"},
+            {"sym": "SERV", "date": "06/10/2026", "kind": "stock", "action": "SOLD",
+             "shares": 400.0, "amount": 0.0, "fees": 0.0, "assigned": False,
+             "time": "2026-06-10T06:52:22+0000"},
+            {"sym": "SERV", "date": "06/10/2026", "kind": "stock", "action": "BOT",
+             "shares": 400.0, "amount": 0.0, "fees": 0.0, "assigned": False,
+             "time": "2026-06-10T06:52:22+0000"},
+            {"sym": "SERV", "date": "09/28/2026", "kind": "stock", "action": "BOT",
+             "shares": 400.0, "amount": -3600.0, "fees": 0.0, "assigned": False,
+             "time": "2026-09-26T07:59:46+0000"},
+            {"sym": "SERV", "date": "11/23/2026", "kind": "stock", "action": "BOT",
+             "shares": 1000.0, "amount": -5000.0, "fees": 0.0, "assigned": False,
+             "time": "2026-11-21T08:03:44+0000"},
+        ]
+        holdings = {"asof": "12/22/2026",
+                    "equities": {"SERV": {"shares": 1400.0, "price": 3.78}}}
+        rows = p._reconstruct_wheels(events, {}, holdings)
+        held = sum(float(r["qty"]) for r in rows
+                   if r["symbol"] == "SERV" and r["status"] == "Holding")
+        self.assertEqual(held, 1400.0)
+
+    def test_internal_journal_keeps_the_assignment_cost(self):
+        events = [
+            {"sym": "DVN", "date": "05/26/2026", "kind": "opt", "otype": "PUT",
+             "amount": 58.0, "fees": 0.0, "strike": "46.5", "exp": "05/29/2026",
+             "qty": 3, "action": "SOLD", "roll": False},
+            {"sym": "DVN", "date": "05/29/2026", "kind": "stock", "action": "BOT",
+             "shares": 300.0, "amount": -13950.0, "fees": 0.0, "assigned": True,
+             "time": "2026-05-29T08:00:40+0000"},
+            {"sym": "DVN", "date": "06/10/2026", "kind": "stock", "action": "SOLD",
+             "shares": 300.0, "amount": 0.0, "fees": 0.0, "assigned": False,
+             "time": "2026-06-10T06:52:22+0000"},
+            {"sym": "DVN", "date": "06/10/2026", "kind": "stock", "action": "BOT",
+             "shares": 300.0, "amount": 0.0, "fees": 0.0, "assigned": False,
+             "time": "2026-06-10T06:52:22+0000"},
+        ]
+        holdings = {"asof": "12/22/2026",
+                    "equities": {"DVN": {"shares": 300.0, "price": 45.93}}}
+        rows = p._reconstruct_wheels(
+            events, {("DVN", "05/29/2026", "46.5", "PUT"): "Assigned"}, holdings)
+        row = next(r for r in rows if r["symbol"] == "DVN" and r["status"] == "Holding")
+        self.assertEqual(row["qty"], "300")
+        self.assertEqual(row["assn_price"], "46.50")
+        self.assertTrue(row["weekly_ror"])
+        self.assertEqual(events[2]["amount"], 0.0)
+
+    def test_account_journal_carries_the_sending_cost(self):
+        sender = "11111111SCHW (LSO)"
+        receiver = "22222222SCHW (Stocks)"
+        lso = [
+            {"sym": "IBM", "date": "05/18/2026", "kind": "stock", "action": "BOT",
+             "shares": 20.0, "amount": -4430.0, "fees": 0.0, "assigned": False,
+             "time": "2026-05-18T14:11:32+0000"},
+            {"sym": "IBM", "date": "06/10/2026", "kind": "stock", "action": "SOLD",
+             "shares": 20.0, "amount": 0.0, "fees": 0.0, "assigned": False,
+             "time": "2026-06-10T06:52:22+0000"},
+            {"sym": "IBM", "date": "06/10/2026", "kind": "stock", "action": "BOT",
+             "shares": 20.0, "amount": 0.0, "fees": 0.0, "assigned": False,
+             "time": "2026-06-10T06:52:22+0000"},
+            {"sym": "IBM", "date": "06/10/2026", "kind": "stock", "action": "SOLD",
+             "shares": 20.0, "amount": 0.0, "fees": 0.0, "assigned": False,
+             "time": "2026-06-10T16:13:14+0000"},
+        ]
+        stocks = [
+            {"sym": "IBM", "date": "06/10/2026", "kind": "stock", "action": "BOT",
+             "shares": 20.0, "amount": 0.0, "fees": 0.0, "assigned": False,
+             "time": "2026-06-10T16:13:15+0000"},
+        ]
+        Path("data").mkdir()
+        for acct, events, shares in (
+                (sender, lso, 0.0), (receiver, stocks, 20.0)):
+            equities = {} if shares == 0 else {"IBM": {"shares": shares, "price": 221.5}}
+            p.events_path(acct).write_text(json.dumps({
+                "account": acct, "events": events, "outcomes": {},
+                "holdings": {"asof": "12/22/2026", "equities": equities},
+            }))
+        rows = p._reconstruct_wheels(
+            stocks, {}, {"asof": "12/22/2026",
+                         "equities": {"IBM": {"shares": 20.0, "price": 221.5}}})
+        row = next(r for r in rows if r["symbol"] == "IBM" and r["status"] == "Holding")
+        self.assertEqual(row["qty"], "20")
+        self.assertEqual(row["assn_price"], "221.50")
+        self.assertTrue(row["weekly_ror"])
+        gone = p._reconstruct_wheels(
+            lso, {}, {"asof": "12/22/2026", "equities": {}})
+        held = sum(float(r["qty"]) for r in gone
+                   if r["symbol"] == "IBM" and r["status"] == "Holding")
+        self.assertEqual(held, 0.0)
+
+    def test_tastytrade_option_transfer_moves_the_long_call(self):
+        from gui.tasty_import import events_from_transactions
+        bought, _ = events_from_transactions([{
+            "transaction-type": "Trade", "transaction-sub-type": "Buy to Open",
+            "instrument-type": "Equity Option", "action": "Buy to Open",
+            "symbol": "NVDA  290119C00135000", "underlying-symbol": "NVDA",
+            "quantity": "1", "executed-at": "2026-12-17T16:35:15.966Z",
+            "value": "4230", "value-effect": "Debit",
+        }])
+        left, _ = events_from_transactions([{
+            "transaction-type": "Receive Deliver",
+            "transaction-sub-type": "Sell to Open",
+            "instrument-type": "Equity Option", "action": "Sell to Open",
+            "symbol": "NVDA  290119C00135000", "underlying-symbol": "NVDA",
+            "quantity": "1", "executed-at": "2026-12-21T22:00:00.000Z",
+            "value": "0", "value-effect": "None",
+            "description": "Transferred 1.0 Short NVDA 01/19/29 Call 135.00",
+        }])
+        arrived, _ = events_from_transactions([{
+            "transaction-type": "Receive Deliver",
+            "transaction-sub-type": "Buy to Open",
+            "instrument-type": "Equity Option", "action": "Buy to Open",
+            "symbol": "NVDA  290119C00135000", "underlying-symbol": "NVDA",
+            "quantity": "1", "executed-at": "2026-12-21T22:00:00.000Z",
+            "value": "0", "value-effect": "None",
+            "description": "Transferred 1.0 Long NVDA 01/19/29 Call 135.00",
+        }])
+        self.assertEqual(left[0]["action"], "SOLD")
+        self.assertEqual(arrived[0]["action"], "BOT")
+        sender = "11111111TT (TT LSO)"
+        receiver = "22222222TT (TT Stocks)"
+        Path("data").mkdir()
+        for acct, events in ((sender, bought + left), (receiver, arrived)):
+            p.events_path(acct).write_text(json.dumps({
+                "account": acct, "events": events, "outcomes": {},
+            }))
+        gone = p._reconstruct_wheels(bought + left, {}, None)
+        self.assertFalse(any(r["symbol"] == "NVDA" and r["status"] == "Open" for r in gone))
+        closed = next(r for r in gone if r["symbol"] == "NVDA")
+        self.assertEqual(closed["premium"], "0.00")
+        kept = p._reconstruct_wheels(arrived, {}, None)
+        row = next(r for r in kept if r["symbol"] == "NVDA")
+        self.assertEqual((row["status"], row["qty"]), ("Open", "1"))
+        self.assertEqual(row["cost_basis"], "42.30")
+        self.assertEqual(row["premium"], "-4230.00")
+        self.assertEqual(row["recovery"], "177.30")
+        self.assertEqual(row["_capital"], 4230.0)
+        self.assertEqual(arrived[0]["amount"], 0.0)
+
+
+class TransactionLedger(_InTempDir):
+    def test_append_keeps_the_raw_row_and_drops_a_repeat_id(self):
+        from gui.ledger import append_transactions, load_ledger
+        from gui.schwab_import import account_label
+
+        label = account_label("54307060")
+        dividend = {
+            "activityId": 1000006,
+            "time": "2026-12-15T12:00:00+0000",
+            "type": "DIVIDEND_OR_INTEREST",
+            "description": "QUALIFIED DIVIDEND",
+            "netAmount": 12.34,
+            "accountNumber": "54307060",
+            "transferItems": [],
+        }
+        added, skipped, total = append_transactions(
+            label, "schwab", [*_SCHWAB_TXNS, dividend])
+        self.assertEqual((added, skipped, total), (4, 0, 4))
+        stored = load_ledger(label)["transactions"]
+        self.assertEqual(stored[0], _SCHWAB_TXNS[0])
+        self.assertEqual(stored[-1]["type"], "DIVIDEND_OR_INTEREST")
+        self.assertEqual(stored[-1]["activityId"], 1000006)
+
+        added, skipped, total = append_transactions(
+            label, "schwab", [*_SCHWAB_TXNS, dividend])
+        self.assertEqual((added, skipped, total), (0, 0, 4))
+        self.assertEqual(load_ledger(label)["transactions"], stored)
+
+    def test_tasty_ledger_keys_on_id_and_keeps_the_api_shape(self):
+        from gui.ledger import append_transactions, load_ledger
+        from gui.tasty_import import account_label
+
+        label = account_label("5WJ53303", "LSO")
+        added, skipped, total = append_transactions(label, "tastytrade", _TT_TXNS)
+        self.assertEqual((added, skipped, total), (3, 0, 3))
+        stored = load_ledger(label)["transactions"]
+        self.assertEqual(stored[0]["transaction-type"], "Trade")
+        self.assertEqual(stored[0]["id"], 1)
+        added, _, total = append_transactions(label, "tastytrade", _TT_TXNS)
+        self.assertEqual((added, total), (0, 3))
+
+    def test_sync_rebuilds_positions_from_the_ledger(self):
+        from gui.ledger import load_ledger
+        from gui.schwab_import import (account_label, events_from_transactions,
+                                       gains_from_transactions)
+        from gui.gains_tab import load_account_history
+
+        p.PortfolioTab._refresh_market_prices = lambda self: None
+        tab = p.PortfolioTab()
+        events, outcomes = events_from_transactions(_SCHWAB_TXNS)
+        label = account_label("54307060")
+        note = tab.import_sync_bundle({
+            "label": label, "number": "54307060", "source": "schwab",
+            "transactions": _SCHWAB_TXNS,
+            "events": events, "outcomes": outcomes,
+            "gains": gains_from_transactions(_SCHWAB_TXNS),
+            "holdings": {"asof": "12/12/2026", "equities": {}},
+            "available_cash": 6691.34,
+            "tx_count": len(_SCHWAB_TXNS),
+        }, source="Schwab")
+        self.assertIn("appended 3 new transaction", note)
+        self.assertEqual(len(load_ledger(label)["transactions"]), 3)
+        self.assertEqual(load_ledger(label)["transactions"][0]["activityId"], 1000003)
+        rows = p._reconstruct_wheels(tab._events, tab._outcomes, tab._holdings)
+        put = next(r for r in rows if r["symbol"] == "MRVL")
+        self.assertEqual(put["status"], "Expired")
+        gains = load_account_history(label)
+        self.assertEqual(len(gains["opt_trades"]), 1)
+        self.assertAlmostEqual(gains["deposits"][0]["amount"], 5000.0)
+
+        note2 = tab.import_sync_bundle({
+            "label": label, "source": "schwab",
+            "transactions": _SCHWAB_TXNS,
+            "holdings": {"asof": "12/12/2026", "equities": {}},
+            "available_cash": 6691.34,
+            "tx_count": len(_SCHWAB_TXNS),
+        }, source="Schwab")
+        self.assertIn("appended 0 new transaction", note2)
+        self.assertEqual(len(load_ledger(label)["transactions"]), 3)
+
+    def test_ledger_wins_over_a_stale_events_file(self):
+        from gui.account_store import events_path
+        from gui.ledger import append_transactions, update_snapshot
+        from gui.schwab_import import account_label
+
+        label = account_label("54307060")
+        append_transactions(label, "schwab", _SCHWAB_TXNS)
+        update_snapshot(label, {"asof": "12/12/2026", "equities": {}}, 100.0)
+        events_path(label).write_text(json.dumps({
+            "account": label,
+            "events": [{"sym": "ZZZ", "date": "01/01/2026", "kind": "stock",
+                        "action": "BOT", "shares": 1, "amount": -1,
+                        "fees": 0, "assigned": False}],
+            "outcomes": {},
+            "holdings": {},
+        }))
+        tab = p.PortfolioTab()
+        tab.load_account(label)
+        self.assertEqual([e["sym"] for e in tab._events], ["MRVL"])
+        self.assertAlmostEqual(tab.available_cash(), 100.0)
+
+    def test_schwab_sync_asks_for_the_full_window(self):
+        from datetime import date, datetime, timedelta, timezone
+        from core.schwab_client import TRANSACTIONS_MAX_DAYS
+        from gui.schwab_import import fetch_account_bundle
+
+        class _Resp:
+            def __init__(self, data):
+                self._data = data
+            def raise_for_status(self):
+                pass
+            def json(self):
+                return self._data
+
+        class _Client:
+            class Account:
+                class Fields:
+                    POSITIONS = "positions"
+            def __init__(self):
+                self.start_date = None
+                self.end_date = None
+            def get_transactions(self, account_hash, start_date=None, end_date=None):
+                self.start_date = start_date
+                self.end_date = end_date
+                return _Resp([])
+            def get_account(self, account_hash, fields=None):
+                return _Resp({"securitiesAccount": {
+                    "positions": [], "currentBalances": {}}})
+
+        client = _Client()
+        recent = [{"date": date.today().strftime("%m/%d/%Y"),
+                   "time": "2026-12-22T15:00:00+0000", "roll": False}]
+        before = datetime.now(timezone.utc)
+        bundle = fetch_account_bundle(client, "54307060", "hash", recent)
+        after = datetime.now(timezone.utc)
+        self.assertIsInstance(client.start_date, datetime)
+        self.assertIsInstance(client.end_date, datetime)
+        self.assertLessEqual(
+            client.end_date - client.start_date,
+            timedelta(days=TRANSACTIONS_MAX_DAYS))
+        self.assertGreaterEqual(client.end_date, before)
+        self.assertLessEqual(client.end_date, after)
+        self.assertEqual(bundle["transactions"], [])
+        self.assertEqual(bundle["source"], "schwab")
+        self.assertIsNone(bundle["warning"])
+
+    def test_later_schwab_sync_starts_at_the_last_sync(self):
+        from datetime import datetime, timedelta, timezone
+        from gui.ledger import append_transactions, format_sync_time, ingest_sync
+        from gui.schwab_import import account_label, fetch_account_bundle
+
+        class _Resp:
+            def __init__(self, data):
+                self._data = data
+            def raise_for_status(self):
+                pass
+            def json(self):
+                return self._data
+
+        class _Client:
+            class Account:
+                class Fields:
+                    POSITIONS = "positions"
+            def __init__(self):
+                self.start_date = None
+            def get_transactions(self, account_hash, start_date=None, end_date=None):
+                self.start_date = start_date
+                return _Resp([])
+            def get_account(self, account_hash, fields=None):
+                return _Resp({"securitiesAccount": {
+                    "positions": [], "currentBalances": {}}})
+
+        label = account_label("54307060")
+        stamp = format_sync_time(datetime.now(timezone.utc) - timedelta(hours=3))
+        append_transactions(label, "schwab", _SCHWAB_TXNS)
+        ingest_sync(label, "schwab", [], {"asof": "12/22/2026", "equities": {}},
+                    None, synced_at=stamp)
+        client = _Client()
+        bundle = fetch_account_bundle(client, "54307060", "hash")
+        self.assertEqual(bundle["sync_start"], stamp)
+        self.assertEqual(client.start_date, datetime.fromisoformat(stamp))
+        self.assertIsNone(bundle["warning"])
+
+    def test_schwab_sync_warns_when_the_last_sync_is_over_a_year_old(self):
+        from datetime import datetime, timedelta, timezone
+        from core.schwab_client import TRANSACTIONS_MAX_DAYS
+        from gui.ledger import append_transactions, format_sync_time, ingest_sync
+        from gui.schwab_import import account_label, fetch_account_bundle
+
+        class _Resp:
+            def __init__(self, data):
+                self._data = data
+            def raise_for_status(self):
+                pass
+            def json(self):
+                return self._data
+
+        class _Client:
+            class Account:
+                class Fields:
+                    POSITIONS = "positions"
+            def __init__(self):
+                self.start_date = None
+                self.end_date = None
+            def get_transactions(self, account_hash, start_date=None, end_date=None):
+                self.start_date = start_date
+                self.end_date = end_date
+                return _Resp([])
+            def get_account(self, account_hash, fields=None):
+                return _Resp({"securitiesAccount": {
+                    "positions": [], "currentBalances": {}}})
+
+        label = account_label("54307060")
+        old = format_sync_time(datetime.now(timezone.utc) - timedelta(days=400))
+        append_transactions(label, "schwab", [])
+        ingest_sync(label, "schwab", [], {"equities": {}}, None, synced_at=old)
+        client = _Client()
+        bundle = fetch_account_bundle(client, "54307060", "hash")
+        self.assertIn("more than a year", bundle["warning"])
+        self.assertLessEqual(
+            client.end_date - client.start_date,
+            timedelta(days=TRANSACTIONS_MAX_DAYS))
+        self.assertGreater(client.start_date, datetime.fromisoformat(old))
+
+        p.PortfolioTab._refresh_market_prices = lambda self: None
+        tab = p.PortfolioTab()
+        note = tab.import_sync_bundle(bundle, source="Schwab")
+        self.assertIn("more than a year", note)
 
 
 if __name__ == "__main__":

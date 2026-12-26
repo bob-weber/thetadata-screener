@@ -119,6 +119,7 @@ lso-tools/
 | `gui/positions_tab.py` | Positions and Closed tabs. |
 | `gui/gains_tab.py` | P&L Chart and Weekly RoR. |
 | `gui/account_store.py` | Per-account JSON files under `data/`. |
+| `gui/ledger.py` | Append-only raw broker ledgers; positions and returns are derived from them. |
 | `gui/schwab_import.py` | Schwab transactions → portfolio events. |
 | `gui/tasty_import.py` | tastytrade transactions → portfolio events. |
 | `gui/sharebook.py` | Average-cost share tracker. |
@@ -289,7 +290,7 @@ a price / Bollinger / RSI chart.
 
 **Sync accounts** pulls transaction history and available cash from Schwab
 and/or tastytrade for the accounts you tick. Schwab's API only covers the last
-~60 days, so keep an older TOS CSV import as the base, then re-sync. You can
+364 days, so keep an older TOS CSV import as the base, then re-sync. You can
 also import a Thinkorswim **Account Statement** CSV (Positions tab → Import).
 It reads the `Cash Balance` section for every option and stock trade, matches
 fees, and reconstructs wheel cycles: put sold → rolled → expired, or assigned →
@@ -301,7 +302,9 @@ missing — and partial fills of one order are kept as the separate fills they a
 
 Tabs cover open positions and cycles, cumulative realized/unrealized P&L, and
 weekly return on allocated capital. The **Help** menu explains how each figure is
-derived.
+derived. **Export for Chat** uses the same account ticks as Sync. Export
+positions writes the live rows. Export transactions writes the stored ledger
+rows. Each export is one CSV, and every row names its account.
 
 One quirk worth knowing: a long-range statement export omits the `RAD` rows that
 mark expiration and assignment, so settled cycles are inferred from their
